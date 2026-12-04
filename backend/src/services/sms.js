@@ -479,6 +479,170 @@ function updateBulkRequestStatus(db, bulkRequestId) {
   db.run('UPDATE bulk_requests SET status = ?, completed_at = ? WHERE id = ?', [status, completedAt, bulkRequestId]);
 }
 
+const RESENDABLE_STATUSES = ['accepted', 'queued', 'submitted', 'unknown', 'failed'];
+const PENDING_STATUSES = ['accepted', 'queued', 'submitted', 'unknown'];
+
+/**
+ * Resends a single pending or failed (not-delivered) SMS message, creating a linked retry attempt
+ * while safely releasing any held reservation on superseded pending attempts.
+ */
+async function resendSmsMessage(db, smppPool, messageId, { actor = null, reason = '', source = 'manual', simulateSandbox = null } = {}) {
+  const orig = db.get(
+    `SELECT m.*, s.value AS sender_value, s.status AS sender_status,
+            cu.status AS customer_status, a.status AS app_status,
+            (SELECT c.test_flag FROM credentials c WHERE c.application_id = m.application_id AND c.status = 'active' ORDER BY c.id DESC LIMIT 1) AS app_test_flag
+     FROM sms_messages m
+     LEFT JOIN sender_ids s ON s.id = m.sender_id_id
+     LEFT JOIN customers cu ON cu.id = m.customer_id
+     LEFT JOIN applications a ON a.id = m.application_id
+     WHERE m.id = ?`,
+    [Number(messageId)]
+  );
+  if (!orig) throw new HttpError(404, 'Message not found', 'MESSAGE_NOT_FOUND');
+  if (!RESENDABLE_STATUSES.includes(orig.status)) {
+    throw new HttpError(400, `Cannot resend message with status "${orig.status}". Only pending or failed messages can be resent.`, 'INVALID_RESEND_STATUS');
+  }
+
+  const alreadyResent = db.get('SELECT id, message_id FROM sms_messages WHERE retry_of = ? LIMIT 1', [orig.id]);
+  if (alreadyResent) {
+    throw new HttpError(409, `Message was already resent as ${alreadyResent.message_id}`, 'ALREADY_RESENT');
+  }
+
+  const msgSettings = getSetting(db, 'message');
+  const retryLimit = Number(msgSettings.retryLimit ?? 2);
+  if (orig.retry_count >= retryLimit) {
+    throw new HttpError(400, `Retry limit (${retryLimit}) exhausted`, 'RETRY_LIMIT_EXCEEDED');
+  }
+
+  if (orig.customer_status && orig.customer_status !== 'active') {
+    throw new HttpError(403, `Customer account is ${orig.customer_status}`, 'CUSTOMER_NOT_ACTIVE');
+  }
+  if (orig.app_status && orig.app_status !== 'active') {
+    throw new HttpError(403, `Application is ${orig.app_status}`, 'APPLICATION_NOT_ACTIVE');
+  }
+  if (orig.sender_status && orig.sender_status !== 'active') {
+    throw new HttpError(403, `Sender ID "${orig.sender_value}" is ${orig.sender_status}`, 'SENDER_NOT_ACTIVE');
+  }
+
+  const isPendingOrig = PENDING_STATUSES.includes(orig.status);
+  const effectiveReason = reason || (isPendingOrig ? 'Resent while pending after standard timeout' : 'Resent after delivery failure');
+  const actorUsername = actor ? actor.username : `system:${source}`;
+
+  if (isPendingOrig) {
+    // Release any held prepaid funds and close the superseded pending record so billing and counts stay accurate.
+    releaseReservationForMessage(db, orig.id, effectiveReason);
+  }
+
+  const now = new Date().toISOString();
+  const newMsgId = generateId('MSG');
+  const account = resolveBillingAccountForCustomer(db, orig.customer_id);
+  const reserveAmt = account && account.type === 'prepaid' ? Number((orig.segments * orig.unit_rate).toFixed(4)) : 0;
+
+  if (account && account.type === 'prepaid' && reserveAmt > 0 && account.balance < reserveAmt) {
+    throw new HttpError(402, 'Insufficient prepaid balance for resend', 'INSUFFICIENT_BALANCE');
+  }
+
+  let retryRowId;
+  db.transaction(() => {
+    if (isPendingOrig) {
+      db.run(
+        `UPDATE sms_messages
+         SET retry_count = retry_count + 1, status = 'failed', error_code = 'RESEND_SUPERSEDED', error_text = ?, updated_at = ?
+         WHERE id = ?`,
+        [effectiveReason, now, orig.id]
+      );
+      addMessageHistory(db, orig.id, orig.status, 'failed', source, `${effectiveReason} -> ${newMsgId}`);
+    } else {
+      db.run('UPDATE sms_messages SET retry_count = retry_count + 1, updated_at = ? WHERE id = ?', [now, orig.id]);
+    }
+
+    if (account && account.type === 'prepaid' && reserveAmt > 0) {
+      const freshBal = Number((account.balance - reserveAmt).toFixed(4));
+      db.run('UPDATE billing_accounts SET balance = ?, updated_at = ? WHERE id = ?', [freshBal, now, account.id]);
+      db.run(
+        `INSERT INTO ledger_entries (entry_code, account_id, customer_id, type, amount, balance_after, reference_type, reference_id, reason, created_by, created_at)
+         VALUES (?, ?, ?, 'reservation', ?, ?, 'sms_retry', ?, ?, ?, ?)`,
+        [generateId('LED'), account.id, account.customer_id, -reserveAmt, freshBal, newMsgId, `Prepaid reservation for resend (${orig.message_id})`, actor ? actor.id : null, now]
+      );
+    }
+
+    const res = db.run(
+      `INSERT INTO sms_messages (bulk_request_id, message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, category, status, billing_state, unit_rate, reserved_amount, retry_count, retry_of, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        orig.bulk_request_id,
+        newMsgId,
+        orig.customer_id,
+        orig.application_id,
+        orig.sender_id_id,
+        orig.company_id,
+        orig.recipient,
+        orig.text,
+        orig.encoding,
+        orig.segments,
+        orig.category,
+        reserveAmt > 0 ? 'reserved' : 'none',
+        orig.unit_rate,
+        reserveAmt,
+        orig.retry_count + 1,
+        orig.id,
+        now,
+        now
+      ]
+    );
+    retryRowId = Number(res.lastInsertRowid);
+    addMessageHistory(db, retryRowId, 'accepted', 'queued', `${source}:${actorUsername}`, `Resend #${orig.retry_count + 1} of ${orig.message_id} (${effectiveReason})`);
+  });
+
+  const useSandbox = simulateSandbox !== null ? Boolean(simulateSandbox) : (Boolean(orig.app_test_flag) || !smppPool.getBoundEntry());
+  try {
+    const smppRes = await smppPool.submitViaPool({
+      sourceAddr: orig.sender_value,
+      destinationAddr: orig.recipient,
+      shortMessage: orig.text,
+      sandbox: useSandbox
+    });
+
+    const ts = new Date().toISOString();
+    db.run(
+      `UPDATE sms_messages SET status = 'submitted', smsc_message_id = ?, smpp_route_id = ?, submitted_at = ?, updated_at = ? WHERE id = ?`,
+      [smppRes.messageId, smppRes.routeId || null, ts, ts, retryRowId]
+    );
+    addMessageHistory(db, retryRowId, 'queued', 'submitted', smppRes.sandbox ? 'sandbox' : 'smpp', `SMSC ID: ${smppRes.messageId}`);
+
+    if (smppRes.sandbox) {
+      processDlr(db, {
+        smscMessageId: smppRes.messageId,
+        segmentNo: 1,
+        receiptCode: 'DELIVRD',
+        receiptText: `id:${smppRes.messageId} stat:DELIVRD err:000`,
+        operatorTimestamp: ts,
+        mappedStatus: 'delivered',
+        rawPduRef: `${source}-sandbox`
+      });
+    }
+  } catch (submitErr) {
+    const ts = new Date().toISOString();
+    db.run(
+      `UPDATE sms_messages SET status = 'failed', error_code = ?, error_text = ?, updated_at = ? WHERE id = ?`,
+      [submitErr.code || 'SUBMIT_FAILED', submitErr.message, ts, retryRowId]
+    );
+    addMessageHistory(db, retryRowId, 'queued', 'failed', 'smpp', submitErr.message);
+    releaseReservationForMessage(db, retryRowId, 'Resend submission failed');
+  }
+
+  if (orig.bulk_request_id) {
+    updateBulkRequestStatus(db, orig.bulk_request_id);
+  }
+
+  return {
+    originalId: orig.id,
+    originalMessageId: orig.message_id,
+    previousStatus: orig.status,
+    message: db.get('SELECT * FROM sms_messages WHERE id = ?', [retryRowId])
+  };
+}
+
 module.exports = {
   submitBulkSms,
   processDlr,
@@ -486,5 +650,8 @@ module.exports = {
   commitBillingForMessage,
   getEffectiveRate,
   addMessageHistory,
-  updateBulkRequestStatus
+  updateBulkRequestStatus,
+  resendSmsMessage,
+  RESENDABLE_STATUSES,
+  PENDING_STATUSES
 };

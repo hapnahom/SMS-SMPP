@@ -444,7 +444,7 @@ async function renderMessagesTab(content) {
       </div>
       <div class="table-wrap table-wrap-tall">
         <table class="data-table">
-          <thead><tr><th>Message ID</th><th>Parent Company</th><th>Sender ID</th><th>Recipient</th><th>Segs</th><th>Status</th><th>Time</th></tr></thead>
+          <thead><tr><th>Message ID</th><th>Parent Company</th><th>Sender ID</th><th>Recipient</th><th>Segs</th><th>Status</th><th>Time</th><th>Action</th></tr></thead>
           <tbody id="pm-tbody"></tbody>
         </table>
       </div>
@@ -465,8 +465,32 @@ async function renderMessagesTab(content) {
     document.getElementById('pm-count').textContent = filtered.length;
     document.getElementById('pm-tbody').innerHTML =
       filtered.length === 0
-        ? `<tr><td colspan="7" class="empty-state">No messages match filters.</td></tr>`
-        : filtered.map((m) => `<tr><td class="mono">${escapeHtml(m.message_id)}</td><td><strong>${escapeHtml(m.parent_company_name)}</strong></td><td class="mono">${escapeHtml(m.sender_value)}</td><td class="mono">${escapeHtml(m.recipient)}</td><td class="mono">${m.segments}</td><td>${statusPill(m.status)}</td><td class="muted">${fmtDate(m.created_at)}</td></tr>`).join('');
+        ? `<tr><td colspan="8" class="empty-state">No messages match filters.</td></tr>`
+        : filtered
+            .map(
+              (m) => `<tr>
+                <td class="mono">${escapeHtml(m.message_id)}</td>
+                <td><strong>${escapeHtml(m.parent_company_name)}</strong></td>
+                <td class="mono">${escapeHtml(m.sender_value)}</td>
+                <td class="mono">${escapeHtml(m.recipient)}</td>
+                <td class="mono">${m.segments}</td>
+                <td>${statusPill(m.status)}</td>
+                <td class="muted">${fmtDate(m.created_at)}</td>
+                <td>${['accepted', 'queued', 'submitted', 'unknown', 'failed'].includes(m.status) ? `<button class="btn btn-sm btn-secondary" data-portal-retry="${m.id}">Resend</button>` : ''}</td>
+              </tr>`
+            )
+            .join('');
+    document.querySelectorAll('button[data-portal-retry]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api(`/api/portal/messages/${btn.dataset.portalRetry}/retry`, { method: 'POST', body: {} });
+          showToast('Message resent');
+          renderMessagesTab(content);
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      };
+    });
   }
   renderRows();
   ['pm-search', 'pm-status', 'pm-from', 'pm-to'].forEach((id) => { const el = document.getElementById(id); el.oninput = renderRows; el.onchange = renderRows; });

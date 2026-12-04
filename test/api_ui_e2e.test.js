@@ -250,3 +250,116 @@ test('End-to-end API coverage: user profile, password change, sessions, notifica
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Auto-resend pending and not-delivered messages after standard time + manual/portal resend', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smpp-autoresend-'));
+  const app = createApp({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath: path.join(tmpDir, 'autoresend.sqlite'),
+    dataDir: tmpDir
+  });
+
+  const addr = await app.start();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'Admin123!' })
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    // Verify default standard time settings exist
+    const settingsRes = await (await fetch(`${baseUrl}/api/settings`, { headers: { Cookie: cookie } })).json();
+    assert.equal(settingsRes.settings.message.autoResendEnabled, true);
+    assert.equal(settingsRes.settings.message.pendingResendMinutes, 5);
+    assert.equal(settingsRes.settings.message.failedResendDelaySeconds, 60);
+
+    // Grab seeded Horizon application + sender ID
+    const appsRes = await (await fetch(`${baseUrl}/api/applications`, { headers: { Cookie: cookie } })).json();
+    const targetApp = appsRes.applications[0];
+    const sendersRes = await (await fetch(`${baseUrl}/api/sender-ids?status=active`, { headers: { Cookie: cookie } })).json();
+    const targetSender = sendersRes.senderIds[0];
+    const acctBefore = app.db.get('SELECT balance FROM billing_accounts WHERE customer_id = ?', [targetApp.customer_id]);
+
+    const nowMs = Date.now();
+    const stalePendingTs = new Date(nowMs - 10 * 60 * 1000).toISOString(); // 10 mins ago (> 5m)
+    const freshPendingTs = new Date(nowMs - 10 * 1000).toISOString(); // 10 secs ago (< 5m)
+    const staleFailedTs = new Date(nowMs - 120 * 1000).toISOString(); // 2 mins ago (> 60s)
+    const freshFailedTs = new Date(nowMs - 10 * 1000).toISOString(); // 10 secs ago (< 60s)
+
+    // Deduct 0.45 to simulate a reserved prepaid pending message
+    const reservedRate = 0.45;
+    app.db.run('UPDATE billing_accounts SET balance = balance - ? WHERE customer_id = ?', [reservedRate, targetApp.customer_id]);
+
+    const r1 = app.db.run(
+      `INSERT INTO sms_messages (message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, status, billing_state, unit_rate, reserved_amount, submitted_at, created_at, updated_at)
+       VALUES ('MSG_AUTO_P_OLD', ?, ?, ?, ?, '+251911700001', 'Stale pending', 'gsm7', 1, 'submitted', 'reserved', ?, ?, ?, ?, ?)`,
+      [targetApp.customer_id, targetApp.id, targetSender.id, targetSender.company_id, reservedRate, reservedRate, stalePendingTs, stalePendingTs, stalePendingTs]
+    );
+    const stalePendingId = Number(r1.lastInsertRowid);
+
+    const r2 = app.db.run(
+      `INSERT INTO sms_messages (message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, status, billing_state, unit_rate, submitted_at, created_at, updated_at)
+       VALUES ('MSG_AUTO_P_NEW', ?, ?, ?, ?, '+251911700002', 'Fresh pending', 'gsm7', 1, 'submitted', 'none', ?, ?, ?, ?)`,
+      [targetApp.customer_id, targetApp.id, targetSender.id, targetSender.company_id, reservedRate, freshPendingTs, freshPendingTs, freshPendingTs]
+    );
+    const freshPendingId = Number(r2.lastInsertRowid);
+
+    app.db.run(
+      `INSERT INTO sms_messages (message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, status, billing_state, unit_rate, created_at, updated_at)
+       VALUES ('MSG_AUTO_F_OLD', ?, ?, ?, ?, '+251911700003', 'Stale failed', 'gsm7', 1, 'failed', 'none', ?, ?, ?)`,
+      [targetApp.customer_id, targetApp.id, targetSender.id, targetSender.company_id, reservedRate, staleFailedTs, staleFailedTs]
+    );
+
+    app.db.run(
+      `INSERT INTO sms_messages (message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, status, billing_state, unit_rate, created_at, updated_at)
+       VALUES ('MSG_AUTO_F_NEW', ?, ?, ?, ?, '+251911700004', 'Fresh failed', 'gsm7', 1, 'failed', 'none', ?, ?, ?)`,
+      [targetApp.customer_id, targetApp.id, targetSender.id, targetSender.company_id, reservedRate, freshFailedTs, freshFailedTs]
+    );
+
+    // Run scheduled auto-resend sweep via jobs API
+    const sweepRes = await fetch(`${baseUrl}/api/jobs/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ job: 'auto_resend_sweep' })
+    });
+    assert.equal(sweepRes.status, 200);
+    const sweepData = await sweepRes.json();
+    assert.equal(sweepData.result.resentPending, 1);
+    assert.equal(sweepData.result.resentFailed, 1);
+    assert.equal(sweepData.result.resentCount, 2);
+
+    // Verify stale pending was superseded (released old reservation -> reserved once -> delivered)
+    const oldPendingRow = app.db.get('SELECT status, error_code, retry_count FROM sms_messages WHERE id = ?', [stalePendingId]);
+    assert.equal(oldPendingRow.error_code, 'RESEND_SUPERSEDED');
+    assert.equal(oldPendingRow.retry_count, 1);
+    const pendingRetryRow = app.db.get('SELECT status, retry_of FROM sms_messages WHERE retry_of = ?', [stalePendingId]);
+    assert.equal(pendingRetryRow.status, 'delivered');
+
+    // Fresh pending and fresh failed must NOT have been resent yet
+    const freshPendingChild = app.db.get('SELECT id FROM sms_messages WHERE retry_of = ?', [freshPendingId]);
+    assert.equal(freshPendingChild, null);
+
+    // Balance check: initial - 0.45 (manual deduct) + 0.45 (release) - 0.45 (stalePending retry) - 0.45 (staleFailed retry) = initial - 0.90
+    const acctAfter = app.db.get('SELECT balance FROM billing_accounts WHERE customer_id = ?', [targetApp.customer_id]);
+    assert.equal(Number((acctBefore.balance - acctAfter.balance).toFixed(2)), 0.9);
+
+    // Manual retry should also work on fresh pending message right away
+    const manualRetry = await fetch(`${baseUrl}/api/sms/messages/${freshPendingId}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ reason: 'Operator manual resend' })
+    });
+    assert.equal(manualRetry.status, 200);
+    const manualData = await manualRetry.json();
+    assert.equal(manualData.message.retry_of, freshPendingId);
+    assert.equal(manualData.message.status, 'delivered');
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -7,7 +7,8 @@ const {
   commitBillingForMessage,
   releaseReservationForMessage,
   processDlr,
-  updateBulkRequestStatus
+  updateBulkRequestStatus,
+  resendSmsMessage
 } = require('../services/sms');
 const jobs = require('../services/jobs');
 const { hasPermission, requirePermission } = require('../middleware/auth');
@@ -67,114 +68,63 @@ function registerSmsOpsRoutes(router, { db }) {
     sendJson(ctx.res, 200, { bulk, messages });
   });
 
-  // Retry failed SMS (Ops / Super Admin)
+  // Retry / Resend pending or failed SMS (Ops / Super Admin)
   router.post('/api/sms/messages/:id/retry', async (ctx) => {
     const actor = requirePermission(ctx, 'sms:retry');
     const id = Number(ctx.params.id);
-    const orig = db.get(
-      `SELECT m.*, s.value AS sender_value, s.status AS sender_status
-       FROM sms_messages m LEFT JOIN sender_ids s ON s.id = m.sender_id_id
-       WHERE m.id = ?`,
-      [id]
-    );
-    if (!orig) throw new HttpError(404, 'Message not found');
-    if (orig.status !== 'failed') {
-      throw new HttpError(400, 'Only failed messages can be retried');
+    let body = {};
+    try {
+      body = await readJsonBody(ctx.req);
+    } catch (_) {
+      body = {};
     }
 
-    const msgSettings = getSetting(db, 'message');
-    const retryLimit = Number(msgSettings.retryLimit ?? 2);
-    if (orig.retry_count >= retryLimit) {
-      throw new HttpError(400, `Retry limit (${retryLimit}) exhausted`, 'RETRY_LIMIT_EXCEEDED');
-    }
-
-    const now = new Date().toISOString();
-    const newMsgId = generateId('MSG');
-    const account = db.get('SELECT * FROM billing_accounts WHERE customer_id = ?', [orig.customer_id]);
-    const reserveAmt = account && account.type === 'prepaid' ? Number((orig.segments * orig.unit_rate).toFixed(4)) : 0;
-
-    if (account && account.type === 'prepaid' && account.balance < reserveAmt) {
-      throw new HttpError(402, 'Insufficient prepaid balance for retry');
-    }
-
-    let retryRowId;
-    db.transaction(() => {
-      db.run('UPDATE sms_messages SET retry_count = retry_count + 1, updated_at = ? WHERE id = ?', [now, orig.id]);
-      if (account && account.type === 'prepaid' && reserveAmt > 0) {
-        const newBal = Number((account.balance - reserveAmt).toFixed(4));
-        db.run('UPDATE billing_accounts SET balance = ?, updated_at = ? WHERE id = ?', [newBal, now, account.id]);
-        db.run(
-          `INSERT INTO ledger_entries (entry_code, account_id, customer_id, type, amount, balance_after, reference_type, reference_id, reason, created_by, created_at)
-           VALUES (?, ?, ?, 'reservation', ?, ?, 'sms_retry', ?, 'Prepaid reservation for retry', ?, ?)`,
-          [generateId('LED'), account.id, orig.customer_id, -reserveAmt, newBal, newMsgId, actor.id, now]
-        );
-      }
-
-      const res = db.run(
-        `INSERT INTO sms_messages (bulk_request_id, message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, category, status, billing_state, unit_rate, reserved_amount, retry_count, retry_of, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          orig.bulk_request_id,
-          newMsgId,
-          orig.customer_id,
-          orig.application_id,
-          orig.sender_id_id,
-          orig.company_id,
-          orig.recipient,
-          orig.text,
-          orig.encoding,
-          orig.segments,
-          orig.category,
-          reserveAmt > 0 ? 'reserved' : 'none',
-          orig.unit_rate,
-          reserveAmt,
-          orig.retry_count + 1,
-          orig.id,
-          now,
-          now
-        ]
-      );
-      retryRowId = Number(res.lastInsertRowid);
-      addMessageHistory(db, retryRowId, 'accepted', 'queued', `retry:${actor.username}`, `Retry of ${orig.message_id}`);
+    const result = await resendSmsMessage(db, ctx.smppPool, id, {
+      actor,
+      reason: String(body.reason || '').trim(),
+      source: 'manual'
     });
-
-    const useSandbox = !ctx.smppPool.getBoundEntry();
-    const smppRes = await ctx.smppPool.submitViaPool({
-      sourceAddr: orig.sender_value,
-      destinationAddr: orig.recipient,
-      shortMessage: orig.text,
-      sandbox: useSandbox
-    });
-
-    const ts = new Date().toISOString();
-    db.run(
-      `UPDATE sms_messages SET status = 'submitted', smsc_message_id = ?, smpp_route_id = ?, submitted_at = ?, updated_at = ? WHERE id = ?`,
-      [smppRes.messageId, smppRes.routeId || null, ts, ts, retryRowId]
-    );
-    addMessageHistory(db, retryRowId, 'queued', 'submitted', smppRes.sandbox ? 'sandbox' : 'smpp', `SMSC ID: ${smppRes.messageId}`);
-
-    if (smppRes.sandbox) {
-      processDlr(db, {
-        smscMessageId: smppRes.messageId,
-        segmentNo: 1,
-        receiptCode: 'DELIVRD',
-        receiptText: `id:${smppRes.messageId} stat:DELIVRD err:000`,
-        operatorTimestamp: ts,
-        mappedStatus: 'delivered',
-        rawPduRef: 'retry-sandbox'
-      });
-    }
 
     recordAudit(db, {
       actorId: actor.id,
       actorUsername: actor.username,
       entityType: 'sms_message',
-      entityId: orig.id,
+      entityId: result.originalId,
       action: 'retry',
-      after: { retryMessageId: newMsgId }
+      after: { retryMessageId: result.message.message_id, previousStatus: result.previousStatus },
+      reason: String(body.reason || '')
     });
 
-    sendJson(ctx.res, 200, { message: db.get('SELECT * FROM sms_messages WHERE id = ?', [retryRowId]) });
+    sendJson(ctx.res, 200, { message: result.message, originalMessageId: result.originalMessageId });
+  });
+
+  // Resend eligible pending / not-delivered messages using standard timeout settings
+  router.post('/api/sms/messages/resend-eligible', async (ctx) => {
+    const actor = requirePermission(ctx, 'sms:retry');
+    let body = {};
+    try {
+      body = await readJsonBody(ctx.req);
+    } catch (_) {
+      body = {};
+    }
+
+    const result = await jobs.runAutoResendSweep(db, ctx.smppPool, {
+      force: true,
+      pendingMinutesOverride: body.pendingMinutes !== undefined ? Number(body.pendingMinutes) : null,
+      failedSecondsOverride: body.failedSeconds !== undefined ? Number(body.failedSeconds) : null
+    });
+
+    recordAudit(db, {
+      actorId: actor.id,
+      actorUsername: actor.username,
+      entityType: 'jobs',
+      entityId: 'auto_resend_sweep',
+      action: 'manual_resend_eligible',
+      after: result,
+      reason: String(body.reason || 'Manual resend of eligible pending/failed messages')
+    });
+
+    sendJson(ctx.res, 200, { result });
   });
 
   // Resolve Unknown DLR (Ops -> Failed immediately; Ops -> Delivered requires FA approval unless Super Admin)
@@ -387,7 +337,8 @@ function registerSmsOpsRoutes(router, { db }) {
     else if (job === 'sender_expiry_sweep') result = jobs.runSenderExpirySweep(db);
     else if (job === 'rollup_sync') result = jobs.runRollupSync(db);
     else if (job === 'retention_cleanup') result = jobs.runRetentionCleanup(db);
-    else result = jobs.runAllJobs(db);
+    else if (job === 'auto_resend_sweep') result = await jobs.runAutoResendSweep(db, ctx.smppPool, { force: Boolean(body.force) });
+    else result = await jobs.runAllJobs(db, { smppPool: ctx.smppPool });
 
     recordAudit(db, {
       actorId: actor.id,

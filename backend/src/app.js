@@ -7,6 +7,8 @@ const { ensureSeeded } = require('./db/seed');
 const { ensureSampleCustomerSeeded, ensureSamplePortalBackfill } = require('./db/demoSeed');
 const { SmppPoolManager } = require('./smpp/pool');
 const { processDlr } = require('./services/sms');
+const { getSetting } = require('./services/settings');
+const { runAutoResendSweep } = require('./services/jobs');
 const { loadSessionUser } = require('./middleware/auth');
 const { Router, sendJson, serveStaticFile, HttpError } = require('./http/router');
 const { registerAuthRoutes } = require('./routes/auth');
@@ -99,13 +101,42 @@ function createApp(overrides = {}) {
     }
   });
 
+  let autoResendTimer = null;
+  let closed = false;
+  let autoResendRunning = false;
+
+  function scheduleNextAutoResend() {
+    if (closed) return;
+    const msgCfg = getSetting(db, 'message');
+    const intervalSec = Math.max(15, Number(msgCfg.autoResendIntervalSeconds || 60));
+    autoResendTimer = setTimeout(async () => {
+      if (closed) return;
+      if (!autoResendRunning) {
+        autoResendRunning = true;
+        try {
+          await runAutoResendSweep(db, smppPool);
+        } catch (err) {
+          console.error('[AutoResend Error]', err);
+        } finally {
+          autoResendRunning = false;
+        }
+      }
+      scheduleNextAutoResend();
+    }, intervalSec * 1000);
+    if (typeof autoResendTimer.unref === 'function') {
+      autoResendTimer.unref();
+    }
+  }
+
   return {
     config,
     db,
     smppPool,
     server,
     start() {
+      closed = false;
       smppPool.start();
+      scheduleNextAutoResend();
       return new Promise((resolve) => {
         server.listen(config.port, config.host, () => {
           resolve(server.address());
@@ -113,6 +144,11 @@ function createApp(overrides = {}) {
       });
     },
     close() {
+      closed = true;
+      if (autoResendTimer) {
+        clearTimeout(autoResendTimer);
+        autoResendTimer = null;
+      }
       smppPool.closeAll();
       return new Promise((resolve) => {
         server.close(() => {

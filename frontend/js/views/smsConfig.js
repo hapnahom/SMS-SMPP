@@ -263,8 +263,26 @@ export async function renderSmsConfig(container, { can, state }) {
           <div class="form-field">
             <label class="form-label">Retry Limit / DLR Window (hrs)</label>
             <div style="display:flex;gap:8px;">
-              <input class="form-input mono" name="retryLimit" type="number" value="${msg.retryLimit ?? 2}" />
-              <input class="form-input mono" name="dlrWindowHours" type="number" value="${billing.dlrWindowHours ?? 24}" />
+              <input class="form-input mono" name="retryLimit" type="number" min="0" max="10" value="${msg.retryLimit ?? 2}" title="Max auto/manual resend attempts" />
+              <input class="form-input mono" name="dlrWindowHours" type="number" min="1" value="${billing.dlrWindowHours ?? 24}" title="DLR expiry window in hours" />
+            </div>
+          </div>
+          <div class="form-field full" style="border-top:1px solid var(--border);padding-top:12px;margin-top:4px;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;">
+              <input type="checkbox" name="autoResendEnabled" ${msg.autoResendEnabled !== false ? 'checked' : ''} />
+              <span>Enable Auto-Resend for Pending & Not-Delivered Messages (Standard Time)</span>
+            </label>
+            <div class="form-help">Automatically re-queues messages stuck in pending (submitted/queued/unknown) or failed after standard time elapses.</div>
+          </div>
+          <div class="form-field">
+            <label class="form-label">Pending Timeout before Resend (minutes)</label>
+            <input class="form-input mono" name="pendingResendMinutes" type="number" min="1" value="${msg.pendingResendMinutes ?? 5}" />
+          </div>
+          <div class="form-field">
+            <label class="form-label">Not-Delivered Delay / Sweep Interval (sec)</label>
+            <div style="display:flex;gap:8px;">
+              <input class="form-input mono" name="failedResendDelaySeconds" type="number" min="5" value="${msg.failedResendDelaySeconds ?? msg.retryBackoffSeconds ?? 60}" title="Seconds after failure before auto-resend" />
+              <input class="form-input mono" name="autoResendIntervalSeconds" type="number" min="15" value="${msg.autoResendIntervalSeconds ?? 60}" title="Scheduler sweep interval in seconds" />
             </div>
           </div>
           <div class="form-field">
@@ -337,10 +355,15 @@ export async function renderSmsConfig(container, { can, state }) {
             defaultPrefix: fd.get('defaultPrefix'),
             defaultFooter: fd.get('defaultFooter'),
             maxRecipientsPerRequest: Number(fd.get('maxRecipientsPerRequest')),
-            retryLimit: Number(fd.get('retryLimit'))
+            retryLimit: Number(fd.get('retryLimit')),
+            autoResendEnabled: Boolean(fd.get('autoResendEnabled')),
+            pendingResendMinutes: Number(fd.get('pendingResendMinutes')),
+            failedResendDelaySeconds: Number(fd.get('failedResendDelaySeconds')),
+            retryBackoffSeconds: Number(fd.get('failedResendDelaySeconds')),
+            autoResendIntervalSeconds: Number(fd.get('autoResendIntervalSeconds'))
           }
         });
-        showToast('SMS structure & defaults saved');
+        showToast('SMS structure & auto-resend policy saved');
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -674,6 +697,7 @@ export async function renderSmsWorkspace(container) {
     <div class="page-header">
       <h1 class="page-title">Send Bulk SMS & Message Logs</h1>
       <div class="actions-row">
+        <button class="btn btn-secondary" id="btn-resend-eligible" title="Resend eligible pending or failed messages using standard timeout settings">Resend Pending / Failed</button>
         <a class="btn btn-secondary" id="sms-csv-export" href="/api/sms/messages?format=csv">Export CSV</a>
       </div>
     </div>
@@ -790,6 +814,7 @@ export async function renderSmsWorkspace(container) {
               <option value="">All Statuses</option>
               <option value="delivered">Delivered</option>
               <option value="submitted">Submitted</option>
+              <option value="queued">Queued</option>
               <option value="unknown">Unknown</option>
               <option value="failed">Failed</option>
               <option value="rejected">Rejected</option>
@@ -1084,7 +1109,7 @@ export async function renderSmsWorkspace(container) {
           bodyHtml: `
             <div style="display:flex;flex-direction:column;gap:12px;">
               <div><strong>Parent Company:</strong> ${escapeHtml(m.parent_company_name || m.customer_name)} ${m.company_name ? `(${escapeHtml(m.company_name)})` : ''}</div>
-              <div><strong>Recipient:</strong> <span class="mono">${escapeHtml(m.recipient)}</span> · ${statusPill(m.status)}</div>
+              <div><strong>Recipient:</strong> <span class="mono">${escapeHtml(m.recipient)}</span> · ${statusPill(m.status)} ${m.retry_count ? `<span class="muted">(Resend #${m.retry_count})</span>` : ''}</div>
               <div><strong>Sender:</strong> <span class="mono">${escapeHtml(m.sender_value)}</span></div>
               <div class="code-box">${escapeHtml(m.text)}</div>
               <div><strong>Billing:</strong> ${escapeHtml(m.billing_state)} · ${Number(m.billed_amount || 0).toFixed(2)}</div>
@@ -1096,7 +1121,7 @@ export async function renderSmsWorkspace(container) {
             </div>
           `,
           footerHtml: `
-            ${m.status === 'failed' ? `<button class="btn btn-secondary" id="md-retry">Retry Failed</button>` : ''}
+            ${['accepted', 'queued', 'submitted', 'unknown', 'failed'].includes(m.status) ? `<button class="btn btn-secondary" id="md-retry">${m.status === 'failed' ? 'Resend Failed SMS' : 'Resend Pending SMS'}</button>` : ''}
             ${m.status === 'unknown' ? `<button class="btn btn-danger" id="md-res-fail">Resolve Failed</button><button class="btn btn-primary" id="md-res-deliv">Resolve Delivered</button>` : ''}
             ${m.pending_resolution_status === 'delivered' ? `<button class="btn btn-primary" id="md-app-res">Approve Delivered</button>` : ''}
             <button class="btn btn-secondary" id="md-close">Close</button>
@@ -1177,4 +1202,18 @@ export async function renderSmsWorkspace(container) {
     });
     renderMsgRows();
   };
+
+  const resendEligBtn = document.getElementById('btn-resend-eligible');
+  if (resendEligBtn) {
+    resendEligBtn.onclick = async () => {
+      try {
+        const res = await api('/api/sms/messages/resend-eligible', { method: 'POST', body: {} });
+        const s = res.result || {};
+        showToast(`Resent ${s.resentCount || 0} message(s) (${s.resentPending || 0} pending, ${s.resentFailed || 0} failed)`);
+        renderSmsWorkspace(container);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+  }
 }

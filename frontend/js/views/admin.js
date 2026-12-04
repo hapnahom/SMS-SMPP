@@ -276,7 +276,7 @@ export async function renderAuditAndJobs(container, { can }) {
     <div class="page-header">
       <h1 class="page-title">Audit Log & Background Jobs</h1>
       <div class="actions-row">
-        ${can('dashboard:system_status') ? `<button class="btn btn-primary" id="btn-run-all-jobs">Run Maintenance Jobs Now</button>` : ''}
+        ${can('dashboard:system_status') ? `<button class="btn btn-secondary" id="btn-run-auto-resend">Run Auto-Resend Sweep</button><button class="btn btn-primary" id="btn-run-all-jobs">Run Maintenance Jobs Now</button>` : ''}
       </div>
     </div>
 
@@ -365,6 +365,20 @@ export async function renderAuditAndJobs(container, { can }) {
     ['aud-search', 'aud-entity', 'aud-from', 'aud-to'].forEach((id) => { document.getElementById(id).value = ''; });
     renderAuditRows();
   };
+
+  const runAutoResendBtn = document.getElementById('btn-run-auto-resend');
+  if (runAutoResendBtn) {
+    runAutoResendBtn.onclick = async () => {
+      try {
+        const res = await api('/api/jobs/run', { method: 'POST', body: { job: 'auto_resend_sweep' } });
+        const s = res.result || {};
+        showToast(`Auto-resend complete: ${s.resentCount || 0} resent (${s.resentPending || 0} pending, ${s.resentFailed || 0} failed)`);
+        renderAuditAndJobs(container, { can });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+  }
 
   const runBtn = document.getElementById('btn-run-all-jobs');
   if (runBtn) {

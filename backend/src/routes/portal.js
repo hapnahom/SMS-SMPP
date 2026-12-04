@@ -11,7 +11,7 @@ const { validateSenderIdFormat, detectSenderIdType } = require('../utils/phone')
 const { parseCookies } = require('../middleware/auth');
 const { recordAudit } = require('../services/audit');
 const { createNotification } = require('../services/notifications');
-const { submitBulkSms } = require('../services/sms');
+const { submitBulkSms, resendSmsMessage } = require('../services/sms');
 const { HttpError, readJsonBody, sendJson, sendText } = require('../http/router');
 
 const PORTAL_COOKIE = 'smpp_portal_session';
@@ -482,6 +482,33 @@ function registerPortalRoutes(router, { db, config }) {
     }
 
     sendJson(ctx.res, 200, { messages });
+  });
+
+  router.post('/api/portal/messages/:id/retry', async (ctx) => {
+    const user = requirePortalPerm(ctx, 'messages');
+    const id = Number(ctx.params.id);
+    const { customerIds } = getScopeIds(db, user);
+    const msg = db.get('SELECT id, customer_id FROM sms_messages WHERE id = ?', [id]);
+    if (!msg) throw new HttpError(404, 'Message not found');
+    if (!customerIds.includes(msg.customer_id)) {
+      throw new HttpError(403, 'Message is outside your portal scope');
+    }
+
+    const result = await resendSmsMessage(db, ctx.smppPool, id, {
+      actor: { id: null, username: `portal:${user.username}` },
+      reason: 'Resent from Company Portal',
+      source: 'portal'
+    });
+
+    recordAudit(db, {
+      actorUsername: `portal:${user.username}`,
+      entityType: 'sms_message',
+      entityId: result.originalId,
+      action: 'portal_resend',
+      after: { retryMessageId: result.message.message_id, previousStatus: result.previousStatus }
+    });
+
+    sendJson(ctx.res, 200, { message: result.message, originalMessageId: result.originalMessageId });
   });
 
   router.get('/api/portal/billing', async (ctx) => {

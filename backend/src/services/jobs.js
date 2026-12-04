@@ -1,6 +1,7 @@
 const { getSetting } = require('./settings');
 const { createNotification } = require('./notifications');
 const { recordAudit } = require('./audit');
+const { resendSmsMessage, PENDING_STATUSES } = require('./sms');
 
 function recordJobRun(db, jobName, status, summary) {
   const now = new Date().toISOString();
@@ -156,12 +157,118 @@ function runRetentionCleanup(db, { nowDate = new Date() } = {}) {
   return summary;
 }
 
-function runAllJobs(db, opts = {}) {
+/**
+ * Automatically resends pending or not-delivered (failed) SMS messages
+ * that have waited past the configured standard timeout thresholds.
+ */
+async function runAutoResendSweep(db, smppPool, { nowDate = new Date(), limit = 100, force = false, pendingMinutesOverride = null, failedSecondsOverride = null } = {}) {
+  const msgCfg = getSetting(db, 'message');
+  if (!force && msgCfg.autoResendEnabled === false) {
+    const summary = { enabled: false, resentCount: 0, resentPending: 0, resentFailed: 0, skippedErrors: 0 };
+    recordJobRun(db, 'auto_resend_sweep', 'skipped', summary);
+    return summary;
+  }
+
+  const retryLimit = Number(msgCfg.retryLimit ?? 2);
+  if (retryLimit <= 0 || !smppPool) {
+    const summary = { enabled: Boolean(msgCfg.autoResendEnabled), resentCount: 0, resentPending: 0, resentFailed: 0, skippedErrors: 0 };
+    recordJobRun(db, 'auto_resend_sweep', 'ok', summary);
+    return summary;
+  }
+
+  const pendingMinutes = pendingMinutesOverride !== null ? Number(pendingMinutesOverride) : Number(msgCfg.pendingResendMinutes ?? 5);
+  const failedSeconds = failedSecondsOverride !== null ? Number(failedSecondsOverride) : Number(msgCfg.failedResendDelaySeconds ?? msgCfg.retryBackoffSeconds ?? 60);
+
+  const pendingCutoff = new Date(nowDate.getTime() - Math.max(0, pendingMinutes) * 60 * 1000).toISOString();
+  const failedCutoff = new Date(nowDate.getTime() - Math.max(0, failedSeconds) * 1000).toISOString();
+
+  const candidates = db.query(
+    `SELECT m.id, m.message_id, m.status
+     FROM sms_messages m
+     JOIN customers cu ON cu.id = m.customer_id
+     JOIN applications a ON a.id = m.application_id
+     LEFT JOIN sender_ids s ON s.id = m.sender_id_id
+     WHERE cu.status = 'active'
+       AND a.status = 'active'
+       AND COALESCE(s.status, 'active') = 'active'
+       AND m.retry_count < ?
+       AND COALESCE(m.error_code, '') != 'RESEND_SUPERSEDED'
+       AND NOT EXISTS (SELECT 1 FROM sms_messages child WHERE child.retry_of = m.id)
+       AND (
+         (m.status IN ('accepted', 'queued', 'submitted', 'unknown') AND COALESCE(m.submitted_at, m.created_at) <= ?)
+         OR
+         (m.status = 'failed' AND COALESCE(m.updated_at, m.created_at) <= ?)
+       )
+     ORDER BY m.id ASC
+     LIMIT ?`,
+    [retryLimit, pendingCutoff, failedCutoff, Number(limit)]
+  );
+
+  let resentPending = 0;
+  let resentFailed = 0;
+  let skippedErrors = 0;
+  const resentIds = [];
+
+  for (const row of candidates) {
+    const isPending = PENDING_STATUSES.includes(row.status);
+    const reason = isPending
+      ? `Auto-resend after ${pendingMinutes}m pending timeout`
+      : `Auto-resend after ${failedSeconds}s failed delay`;
+    try {
+      const out = await resendSmsMessage(db, smppPool, row.id, { source: 'auto_resend', reason });
+      resentIds.push(out.message.message_id);
+      if (isPending) resentPending += 1;
+      else resentFailed += 1;
+    } catch (_) {
+      skippedErrors += 1;
+    }
+  }
+
+  const resentCount = resentPending + resentFailed;
+  if (resentCount > 0) {
+    createNotification(db, {
+      targetRole: 'tech_ops',
+      type: 'auto_resend',
+      title: `Auto-Resent ${resentCount} SMS Message(s)`,
+      message: `${resentPending} pending & ${resentFailed} failed message(s) resent per standard timeout policy.`,
+      link: '/sms'
+    });
+    recordAudit(db, {
+      actorUsername: 'system:auto_resend',
+      entityType: 'jobs',
+      entityId: 'auto_resend_sweep',
+      action: 'auto_resend',
+      after: { resentCount, resentPending, resentFailed, resentIds }
+    });
+  }
+
+  const summary = {
+    enabled: Boolean(msgCfg.autoResendEnabled),
+    pendingMinutes,
+    failedSeconds,
+    pendingCutoff,
+    failedCutoff,
+    checkedCount: candidates.length,
+    resentCount,
+    resentPending,
+    resentFailed,
+    skippedErrors
+  };
+  recordJobRun(db, 'auto_resend_sweep', 'ok', summary);
+  return summary;
+}
+
+async function runAllJobs(db, opts = {}) {
+  const autoResendSweep = opts.smppPool
+    ? await runAutoResendSweep(db, opts.smppPool, opts)
+    : { skipped: true, reason: 'No SMPP pool provided' };
+
   return {
     dlrSweep: runDlrSweep(db, opts),
     senderExpirySweep: runSenderExpirySweep(db, opts),
     rollupSync: runRollupSync(db),
-    retentionCleanup: runRetentionCleanup(db, opts)
+    retentionCleanup: runRetentionCleanup(db, opts),
+    autoResendSweep
   };
 }
 
@@ -170,5 +277,6 @@ module.exports = {
   runSenderExpirySweep,
   runRollupSync,
   runRetentionCleanup,
+  runAutoResendSweep,
   runAllJobs
 };

@@ -2,12 +2,13 @@ const { DEFAULT_SETTINGS } = require('../db/seed');
 const { recordAudit } = require('./audit');
 
 function getSetting(db, key) {
+  const defaults = DEFAULT_SETTINGS[key] || {};
   const row = db.get('SELECT value_json FROM settings WHERE key = ?', [key]);
-  if (!row) return DEFAULT_SETTINGS[key] || {};
+  if (!row) return defaults;
   try {
-    return JSON.parse(row.value_json);
+    return { ...defaults, ...JSON.parse(row.value_json) };
   } catch {
-    return DEFAULT_SETTINGS[key] || {};
+    return defaults;
   }
 }
 
@@ -15,11 +16,12 @@ function getAllSettings(db) {
   const rows = db.query('SELECT key, value_json, updated_by, updated_at FROM settings');
   const result = {};
   for (const k of Object.keys(DEFAULT_SETTINGS)) {
-    result[k] = DEFAULT_SETTINGS[k];
+    result[k] = { ...DEFAULT_SETTINGS[k] };
   }
   for (const row of rows) {
     try {
-      result[row.key] = JSON.parse(row.value_json);
+      const defaults = DEFAULT_SETTINGS[row.key] || {};
+      result[row.key] = { ...defaults, ...JSON.parse(row.value_json) };
     } catch {
       // keep default
     }
