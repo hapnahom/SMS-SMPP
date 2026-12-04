@@ -1,13 +1,15 @@
 {
-  "name": "test-smmp",
-  "version": "1.0.0",
-  "description": "",
+  "name": "smpp-middleware",
+  "version": "2.0.0",
+  "description": "Enterprise Bulk SMS Management Platform built on smpp-middleware",
   "main": "server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server.js"
+    "start": "node server.js",
+    "start:backend": "node backend/server.js",
+    "build": "node scripts/build.js",
+    "test": "node --test test/*.test.js"
   },
-  "keywords": [],
+  "keywords": ["smpp", "sms", "bulk-sms", "middleware"],
   "author": "",
   "license": "ISC",
   "type": "commonjs",

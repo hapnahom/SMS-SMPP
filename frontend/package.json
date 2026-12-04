@@ -1,0 +1,10 @@
+{
+  "name": "smpp-middleware-frontend",
+  "version": "2.0.0",
+  "description": "Admin Platform and Company Portal UI for Enterprise Bulk SMS Platform",
+  "type": "module",
+  "scripts": {
+    "build": "node ../scripts/build.js"
+  },
+  "license": "ISC"
+}
