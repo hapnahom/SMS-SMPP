@@ -1,28 +1,127 @@
 # Enterprise Bulk SMS Management Platform (`smpp-middleware`)
 
-Pure JavaScript Node.js + built-in SQLite + SMPP middleware extended into an internal Bulk SMS Management Platform with a separate Company Portal.
+Pure JavaScript (CommonJS backend + ES module frontend) Node.js, built-in `node:sqlite`, and SMPP middleware platform featuring an internal **Admin Platform** and an isolated **Company Portal** for multi-tenant bulk SMS operations, sender ID governance, billing, and automated retry management.
+
+---
+
+## Key Features
+
+- **Customer & Sub-Company Hierarchy:** Manage parent companies and sub-companies/customers under one billing parent, with parent company attribution on message logs, invoices, and reports.
+- **Company Portal & Granular Access Control:** Isolated customer portal (`/portal`) with per-company and per-user module permissions (`overview`, `sub_customers`, `sender_ids`, `api_keys`, `send_sms`, `messages`, `billing`, `reports`) and admin toggle (`canCreateApi`) controlling whether a company can self-issue API keys or use admin-issued keys only.
+- **Sender ID Lifecycle (Number & Company Name):** Supports numeric short codes (4–15 digits) and alphanumeric company names (1–11 chars) with supporting document uploads, review/approval workflow, conflict detection, and expiry tracking.
+- **SMS Structure & Bulk SMS Composer:** Configurable GSM-7 / UCS-2 encoding & segmentation rules, default prefix/footer templates, live SMS structure inspector, and bulk recipient entry via **Manual/Paste**, **Customer Contacts Selection**, or **CSV / TXT Import**.
+- **Standard-Time Auto-Resend (Pending & Not-Delivered):** Background scheduler and manual triggers automatically resend messages stuck in pending states (`accepted`, `queued`, `submitted`, `unknown`) after `pendingResendMinutes` (default `5` min) or not-delivered (`failed`) after `failedResendDelaySeconds` (default `60` sec), up to `retryLimit` (default `2`), safely releasing held prepaid reservations on superseded attempts to avoid double charging.
+- **SMPP Session Pool & Sandbox Mode:** Persistent `smpp` transceiver/transmitter connections with automatic keepalive (`enquire_link`) and delivery receipt (`deliver_sm`) processing, plus automatic sandbox fallback for local testing when no external SMSC is bound.
+- **Prepaid & Postpaid Billing:** Real-time prepaid reservations/releases/deductions, postpaid billing cycle runs, invoice approval/issuance workflow, payment recording/approval, and ledger/customer statements.
+- **RBAC, User Profiles, Reports & Audit Trail:** 6 internal roles (`super_admin`, `account_manager`, `tech_ops`, `finance_officer`, `finance_approver`, `management`), user profile/password/session management, sticky-header responsive tables with multi-criteria filtering, saved report views, CSV exports, and full audit logging.
+
+---
 
 ## Project Structure
 
-- `backend/` — Node.js HTTP server, `node:sqlite` database, migrations, RBAC, billing engine, SMPP session pool, and REST APIs (`backend/server.js`, `backend/src/`).
-- `frontend/` — Admin Platform SPA (`frontend/index.html`, `frontend/js/main.js`) and separate Company Portal SPA (`frontend/portal.html`, `frontend/js/portal.js`).
-- `scripts/build.js` — Validates backend & frontend JS syntax and builds `frontend/dist/`.
-- `test/` — Unit, workflow, and API-to-UI alignment E2E tests (`node --test`).
-- `server.js` — Root entrypoint launching `backend/server.js`.
-- `index.html` — Legacy SMS API Playground (`/playground`).
+```text
+.
+├── backend/
+│   ├── package.json
+│   ├── server.js                 # Backend entrypoint
+│   └── src/
+│       ├── app.js                # HTTP server, static routing, auto-resend scheduler
+│       ├── config.js             # Environment & directory configuration
+│       ├── db/                   # node:sqlite wrapper, migrations, RBAC & demo seeds
+│       ├── http/                 # Lightweight router & JSON/CSV helpers
+│       ├── middleware/           # Session auth & RBAC checks
+│       ├── routes/               # REST APIs (auth, customers, senderIds, smsConfig, smsOps, billing, reports, portal, ...)
+│       ├── services/             # SMS dispatch/resend, billing, background jobs, audit, settings, notifications
+│       ├── smpp/                 # SMPP connection pool & DLR parser
+│       └── utils/                # Crypto, phone validation, GSM-7/UCS-2 segmentation
+├── frontend/
+│   ├── package.json
+│   ├── index.html                # Admin Platform SPA
+│   ├── portal.html               # Separate Company Portal SPA
+│   ├── styles.css                # Responsive layout, collapsible sidebar, sticky-header tables
+│   ├── js/
+│   │   ├── api.js                # Shared fetch client, modal/toast helpers
+│   │   ├── main.js               # Admin shell, dashboard, global search, routing
+│   │   ├── portal.js             # Company Portal SPA
+│   │   └── views/                # Modular admin views (customers, senderIds, smsConfig, billing, profile, admin)
+│   └── dist/                     # Built bundle metadata (generated by build script)
+├── scripts/
+│   └── build.js                  # Syntax verification (backend + frontend) & dist bundle
+├── test/                         # node:test unit, workflow, and API-to-UI E2E tests
+├── server.js                     # Root entrypoint launching backend/server.js
+├── index.html                    # Legacy SMS API Playground (/playground)
+└── package.json
+```
 
-## Commands
+---
+
+## Quick Start
+
+**Requirements:** Node.js 22+ (uses built-in `node:sqlite` and `node:test`).
 
 ```bash
+# 1. Install dependencies
 npm install
+
+# 2. Validate syntax & build frontend/dist
 npm run build
+
+# 3. Run unit, workflow & E2E tests
 npm test
+
+# 4. Start the server (default http://localhost:3000)
 npm start
 ```
 
-## Access
+> On Windows PowerShell, use `npm.cmd` if script execution policy restricts `npm.ps1` (e.g., `npm.cmd run build`, `npm.cmd test`).
 
-- **Admin Platform:** `http://localhost:3000/` (`admin` / `Admin123!`)
-- **Company Portal:** `http://localhost:3000/portal` (`horizon_portal` / `Portal123!`)
-- **Legacy Playground:** `http://localhost:3000/playground`
-- **Health:** `http://localhost:3000/health`
+---
+
+## Default Access & Seeded Accounts
+
+| Portal | URL | Username | Password | Role / Scope |
+| --- | --- | --- | --- | --- |
+| **Admin Platform** | `http://localhost:3000/` | `admin` | `Admin123!` | Super Admin |
+| **Account Manager** | `http://localhost:3000/` | `am_user` | `Admin123!` | Account Manager |
+| **Technical Ops** | `http://localhost:3000/` | `ops_user` | `Admin123!` | Technical Ops |
+| **Finance Officer** | `http://localhost:3000/` | `fo_user` | `Admin123!` | Finance Officer |
+| **Finance Approver** | `http://localhost:3000/` | `fa_user` | `Admin123!` | Finance Approver |
+| **Management** | `http://localhost:3000/` | `mgmt_user` | `Admin123!` | Read-only Management |
+| **Company Portal** | `http://localhost:3000/portal` | `horizon_portal` | `Portal123!` | Sample Parent Company (`Ethio Horizon Group`) |
+| **Legacy Playground** | `http://localhost:3000/playground` | — | — | Standalone SMPP/SMS API test page |
+| **Health Check** | `http://localhost:3000/health` | — | — | Server & SMPP status JSON |
+
+---
+
+## Environment Variables
+
+Optional variables supported in `.env` or process environment ([`backend/src/config.js`](backend/src/config.js)):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `3000` | HTTP server port |
+| `HOST` | `0.0.0.0` | HTTP bind host |
+| `DATA_DIR` | `./data` | SQLite database storage directory |
+| `DB_PATH` | `./data/platform.sqlite` | SQLite file path |
+| `UPLOAD_DIR` | `./uploads` | Supporting document upload folder |
+| `FRONTEND_DIR` | `./frontend` | Static frontend assets folder |
+| `SMPP_HOST` | `""` | Optional default SMSC host seeded on fresh database |
+| `SMPP_PORT` | `2775` | Default SMPP port |
+| `SMPP_SYSTEM_ID` | `""` | Default SMPP `system_id` |
+| `SMPP_PASSWORD` | `""` | Default SMPP password |
+| `SMPP_SOURCE_ADDR` | `""` | Default SMPP source address |
+
+---
+
+## Core API & Resend Endpoints
+
+### Customer Bulk SMS API (`v1`)
+- `POST /v1/sms/bulk` — Submit bulk SMS using `apiKey` + `apiSecret` (body or `x-api-key` / `x-api-secret` headers), `senderId`, `recipients`, `text`, and optional `category` / `externalRef`.
+- `GET /v1/sms/:id/status` — Query delivery status for a `message_id`.
+- `POST /v1/sms/:id/dlr` — Register a webhook `callbackUrl` for DLR delivery updates.
+
+### Admin & Portal Resend / Jobs Endpoints
+- `POST /api/sms/messages/:id/retry` — Manually resend a pending (`accepted`, `queued`, `submitted`, `unknown`) or failed message.
+- `POST /api/sms/messages/resend-eligible` — Immediately sweep and resend all pending/failed messages past their configured standard timeout thresholds.
+- `POST /api/jobs/run` — Run maintenance/background jobs (`dlr_sweep`, `sender_expiry_sweep`, `rollup_sync`, `retention_cleanup`, `auto_resend_sweep`, or `all`).
+- `POST /api/portal/messages/:id/retry` — Company Portal action allowing a customer to resend a pending/failed message in their scope.
