@@ -4,7 +4,7 @@ const { getSetting } = require('../services/settings');
 const { requirePermission } = require('../middleware/auth');
 const { HttpError, readJsonBody, sendJson } = require('../http/router');
 
-const DEFAULT_PORTAL_PERMS = ['overview', 'sub_customers', 'sender_ids', 'send_sms', 'messages', 'reports'];
+const DEFAULT_PORTAL_PERMS = ['overview', 'sub_customers', 'sender_ids', 'test_sms', 'send_sms', 'messages', 'billing', 'reports'];
 
 function nextCustomerReference(db) {
   const row = db.get('SELECT MAX(id) AS maxId FROM customers');
@@ -87,7 +87,11 @@ function registerCustomerRoutes(router, { db }) {
       if (!parentCustomer) throw new HttpError(404, 'Parent company not found');
     }
 
-    const billingType = body.billingType || (parentCustomer ? parentCustomer.billing_type : 'prepaid');
+    // Sub-companies always bill through the parent's account, so they inherit its billing type.
+    const parentAccount = parentCustomer ? db.get('SELECT type FROM billing_accounts WHERE customer_id = ?', [parentCustomer.id]) : null;
+    const billingType = parentCustomer
+      ? ((parentAccount && parentAccount.type) || parentCustomer.billing_type)
+      : (body.billingType || 'prepaid');
     if (!name) throw new HttpError(400, 'Customer/Company name is required', 'VALIDATION_ERROR');
     if (!['prepaid', 'postpaid'].includes(billingType)) {
       throw new HttpError(400, 'Billing type must be prepaid or postpaid', 'VALIDATION_ERROR');

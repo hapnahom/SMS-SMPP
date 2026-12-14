@@ -259,6 +259,21 @@ const DEFAULT_SETTINGS = {
     twofaRequired: false,
     loginLockoutAttempts: 5
   },
+  test_mode: {
+    enabled: true,
+    label: 'TEST SMS - NOT A REAL TRANSACTION',
+    labelPosition: 'prefix',
+    maskChar: '*',
+    maskStyle: 'fixed',
+    fixedMaskLength: 2,
+    maskNumbers: true,
+    maskCurrency: true,
+    currencyTokens: ['ETB', 'Birr', 'Br', 'USD', 'EUR', 'GBP', '$', '€', '£'],
+    deliveryMode: 'live_masked',
+    maxRecipientsPerRequest: 5,
+    dailyLimitPerCustomer: 50,
+    requireTestBeforeLive: true
+  },
   integrations: {
     apiBaseUrl: 'http://localhost:3000',
     sandboxMode: true,

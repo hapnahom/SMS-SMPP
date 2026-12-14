@@ -429,6 +429,8 @@ function changeAccountType(db, customerId, newType, reason, actor) {
   db.transaction(() => {
     db.run('UPDATE billing_accounts SET type = ?, updated_at = ? WHERE id = ?', [newType, now, account.id]);
     db.run('UPDATE customers SET billing_type = ?, updated_at = ? WHERE id = ?', [newType, now, Number(customerId)]);
+    // Sub-companies bill through the parent account, so keep their billing type aligned with it.
+    db.run('UPDATE customers SET billing_type = ?, updated_at = ? WHERE parent_customer_id = ?', [newType, now, Number(customerId)]);
   });
 
   recordAudit(db, {

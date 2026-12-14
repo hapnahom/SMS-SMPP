@@ -3,6 +3,26 @@ const { analyzeMessage } = require('../utils/segmentation');
 const { normalizePhone } = require('../utils/phone');
 const { getSetting } = require('./settings');
 const { HttpError } = require('../http/router');
+const { getTestModeConfig, buildTestMessage, getTestUsageToday } = require('./testMode');
+
+/**
+ * Resolves a requested category against the admin-configured category list (Settings → Message → categories).
+ * Matching is case-insensitive and returns the admin's spelling so reports group consistently.
+ */
+function resolveCategory(db, requested, fallback = 'Transactional') {
+  const msgSettings = getSetting(db, 'message');
+  const configured = Array.isArray(msgSettings.categories) && msgSettings.categories.length
+    ? msgSettings.categories.map((c) => String(c).trim()).filter(Boolean)
+    : ['OTP', 'Transactional', 'Alert', 'Marketing'];
+  const wanted = String(requested || fallback || '').trim();
+  const match = configured.find((c) => c.toLowerCase() === wanted.toLowerCase());
+  if (match) return match;
+  if (!requested) {
+    const fb = configured.find((c) => c.toLowerCase() === String(fallback || '').toLowerCase());
+    return fb || configured[0];
+  }
+  throw new HttpError(400, `Category "${wanted}" is not configured. Allowed: ${configured.join(', ')}`, 'INVALID_CATEGORY');
+}
 
 function addMessageHistory(db, smsMessageId, fromStatus, toStatus, source = 'system', note = '') {
   db.run(
@@ -85,6 +105,12 @@ function authenticateApplication(db, apiKey, apiSecret) {
   if (!cred || cred.status !== 'active' || !verifySecret(apiSecret, cred.secret_hash)) {
     throw new HttpError(401, 'Invalid API credentials', 'INVALID_CREDENTIALS');
   }
+  // Key prefix must match its environment so a test key can never be used as a live key (or vice versa).
+  const keyIsTest = String(cred.api_key).startsWith('ak_test_');
+  const keyIsLive = String(cred.api_key).startsWith('ak_live_');
+  if ((keyIsTest && !cred.test_flag) || (keyIsLive && cred.test_flag)) {
+    throw new HttpError(401, 'API key environment mismatch', 'KEY_ENVIRONMENT_MISMATCH');
+  }
   if (cred.customer_status !== 'active') {
     throw new HttpError(403, `Customer "${cred.customer_name}" is ${cred.customer_status}`, 'CUSTOMER_NOT_ACTIVE');
   }
@@ -95,7 +121,7 @@ function authenticateApplication(db, apiKey, apiSecret) {
   return cred;
 }
 
-async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = null, senderId, recipients, text, category, externalRef = '', simulateSandbox = false }) {
+async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = null, senderId, recipients, text, category, externalRef = '', simulateSandbox = false, testMode = false }) {
   const startedAt = Date.now();
   let appCred = null;
 
@@ -121,9 +147,17 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
       if (app.app_status !== 'active') {
         throw new HttpError(403, `Application "${app.app_name}" is ${app.app_status}`, 'APPLICATION_NOT_ACTIVE');
       }
-      appCred = { ...app, test_flag: simulateSandbox ? 1 : 0 };
+      // simulateSandbox only controls delivery (no real SMSC); it does not make the message a test message.
+      appCred = { ...app, test_flag: 0 };
     } else {
       throw new HttpError(401, 'API key and secret are required', 'MISSING_CREDENTIALS');
+    }
+
+    // Test mode: test API keys (ak_test_...) or explicit portal test sends.
+    const isTest = Boolean(testMode) || Boolean(appCred.test_flag);
+    const testCfg = isTest ? getTestModeConfig(db) : null;
+    if (isTest && !testCfg.enabled) {
+      throw new HttpError(403, 'Test SMS mode is disabled by the platform administrator', 'TEST_MODE_DISABLED');
     }
 
     const recipientList = Array.isArray(recipients) ? recipients : [recipients];
@@ -136,6 +170,9 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
     if (recipientList.length > maxRecipients) {
       throw new HttpError(400, `Recipient count exceeds maximum (${maxRecipients})`, 'MAX_RECIPIENTS_EXCEEDED');
     }
+    if (isTest && recipientList.length > testCfg.maxRecipientsPerRequest) {
+      throw new HttpError(400, `Test SMS allows at most ${testCfg.maxRecipientsPerRequest} recipient(s) per request`, 'TEST_MAX_RECIPIENTS_EXCEEDED');
+    }
 
     if (!text || String(text).trim().length === 0) {
       throw new HttpError(400, 'Message text is required', 'EMPTY_TEXT');
@@ -143,11 +180,13 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
 
     const prefix = String(msgSettings.defaultPrefix || '').trim();
     const footer = String(msgSettings.defaultFooter || '').trim();
-    const finalText = [prefix, String(text).trim(), footer].filter(Boolean).join(' ');
+    const composedText = [prefix, String(text).trim(), footer].filter(Boolean).join(' ');
+    const testBuild = isTest ? buildTestMessage(composedText, testCfg) : null;
+    const finalText = isTest ? testBuild.text : composedText;
 
     const sender = resolveSenderForApp(db, appCred, senderId);
     const analysis = analyzeMessage(finalText);
-    const effectiveCategory = category || appCred.default_category || 'Transactional';
+    const effectiveCategory = resolveCategory(db, category, appCred.default_category || 'Transactional');
 
     // Check daily limit
     if (appCred.daily_limit > 0) {
@@ -179,9 +218,16 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
     const billingCustomerId = appCred.parent_customer_id || appCred.customer_id;
     const parentCompanyName = appCred.parent_customer_name || appCred.customer_name;
     const validCount = validated.filter((v) => v.valid).length;
-    const rate = getEffectiveRate(db, billingCustomerId);
+    if (isTest && testCfg.dailyLimitPerCustomer > 0) {
+      const usedToday = getTestUsageToday(db, billingCustomerId);
+      if (usedToday + validCount > testCfg.dailyLimitPerCustomer) {
+        throw new HttpError(429, `Daily test SMS limit reached (${usedToday}/${testCfg.dailyLimitPerCustomer})`, 'TEST_DAILY_LIMIT_EXCEEDED');
+      }
+    }
+    // Test messages are never billed: no rate, no reservation, no balance / credit-limit checks.
+    const rate = isTest ? 0 : getEffectiveRate(db, billingCustomerId);
     const totalReserve = Number((validCount * analysis.segments * rate).toFixed(4));
-    const account = db.get('SELECT * FROM billing_accounts WHERE customer_id = ?', [billingCustomerId]);
+    const account = isTest ? null : db.get('SELECT * FROM billing_accounts WHERE customer_id = ?', [billingCustomerId]);
 
     // Check prepaid balance / postpaid credit limit
     if (account && account.type === 'prepaid' && totalReserve > 0) {
@@ -204,8 +250,8 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
 
     db.transaction(() => {
       const bulkRes = db.run(
-        `INSERT INTO bulk_requests (bulk_code, external_ref, customer_id, application_id, sender_id_id, category, text, encoding, segments_per_recipient, segment_count_total, recipient_count, status, received_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?)`,
+        `INSERT INTO bulk_requests (bulk_code, external_ref, customer_id, application_id, sender_id_id, category, text, encoding, segments_per_recipient, segment_count_total, recipient_count, status, received_at, is_test)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?)`,
         [
           bulkCode,
           externalRef,
@@ -218,7 +264,8 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
           analysis.segments,
           validCount * analysis.segments,
           validated.length,
-          now
+          now,
+          isTest ? 1 : 0
         ]
       );
       bulkId = Number(bulkRes.lastInsertRowid);
@@ -242,8 +289,8 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
 
         const recipientDisplay = item.valid ? item.normalized : item.raw;
         const mRes = db.run(
-          `INSERT INTO sms_messages (bulk_request_id, message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, category, status, billing_state, unit_rate, reserved_amount, error_code, error_text, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO sms_messages (bulk_request_id, message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, category, status, billing_state, unit_rate, reserved_amount, error_code, error_text, created_at, updated_at, is_test, original_text)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             bulkId,
             msgId,
@@ -263,7 +310,9 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
             item.errorCode || '',
             item.errorText || '',
             now,
-            now
+            now,
+            isTest ? 1 : 0,
+            isTest ? testBuild.originalText : ''
           ]
         );
         const smsRowId = Number(mRes.lastInsertRowid);
@@ -273,8 +322,12 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
     });
 
     // Dispatch queued messages through SMPP pool (or sandbox)
-    const useSandbox = Boolean(appCred.test_flag) || simulateSandbox || (!smppPool.getBoundEntry());
-    const sandboxReason = !appCred.test_flag && !simulateSandbox && !smppPool.getBoundEntry() ? 'sandbox_fallback_no_bound_route' : 'sandbox';
+    // Live messages go to the bound SMSC (sandbox fallback when none is bound).
+    // Test messages follow the admin's test delivery mode: 'live_masked' delivers the masked, labelled text to the handset;
+    // 'sandbox' simulates delivery only.
+    const hasBound = Boolean(smppPool.getBoundEntry());
+    const useSandbox = simulateSandbox || !hasBound || (isTest && testCfg.deliveryMode === 'sandbox');
+    const sandboxReason = isTest ? 'test_sandbox' : (!simulateSandbox && !hasBound ? 'sandbox_fallback_no_bound_route' : 'sandbox');
 
     for (const msg of createdMessages) {
       if (!msg.valid) continue;
@@ -327,6 +380,12 @@ async function submitBulkSms(db, smppPool, { apiKey, apiSecret, applicationId = 
 
     return {
       success: true,
+      mode: isTest ? 'test' : 'live',
+      isTest,
+      billed: !isTest,
+      finalText: isTest ? finalText : undefined,
+      maskedTokens: isTest ? testBuild.maskedCount : undefined,
+      category: effectiveCategory,
       bulkId: bulkCode,
       senderId: sender.value,
       senderType: sender.type,
@@ -377,6 +436,7 @@ function releaseReservationForMessage(db, smsRowId, reason = 'Message failed') {
 function commitBillingForMessage(db, smsRowId) {
   const msg = db.get('SELECT * FROM sms_messages WHERE id = ?', [smsRowId]);
   if (!msg) return;
+  if (msg.is_test) return; // Test SMS are never billed
   if (msg.billing_state === 'billable' || msg.billing_state === 'unbilled' || msg.billing_state === 'invoiced') return;
 
   const account = resolveBillingAccountForCustomer(db, msg.customer_id);
@@ -489,8 +549,7 @@ const PENDING_STATUSES = ['accepted', 'queued', 'submitted', 'unknown'];
 async function resendSmsMessage(db, smppPool, messageId, { actor = null, reason = '', source = 'manual', simulateSandbox = null } = {}) {
   const orig = db.get(
     `SELECT m.*, s.value AS sender_value, s.status AS sender_status,
-            cu.status AS customer_status, a.status AS app_status,
-            (SELECT c.test_flag FROM credentials c WHERE c.application_id = m.application_id AND c.status = 'active' ORDER BY c.id DESC LIMIT 1) AS app_test_flag
+            cu.status AS customer_status, a.status AS app_status
      FROM sms_messages m
      LEFT JOIN sender_ids s ON s.id = m.sender_id_id
      LEFT JOIN customers cu ON cu.id = m.customer_id
@@ -535,7 +594,8 @@ async function resendSmsMessage(db, smppPool, messageId, { actor = null, reason 
 
   const now = new Date().toISOString();
   const newMsgId = generateId('MSG');
-  const account = resolveBillingAccountForCustomer(db, orig.customer_id);
+  const isTest = Boolean(orig.is_test);
+  const account = isTest ? null : resolveBillingAccountForCustomer(db, orig.customer_id);
   const reserveAmt = account && account.type === 'prepaid' ? Number((orig.segments * orig.unit_rate).toFixed(4)) : 0;
 
   if (account && account.type === 'prepaid' && reserveAmt > 0 && account.balance < reserveAmt) {
@@ -567,8 +627,8 @@ async function resendSmsMessage(db, smppPool, messageId, { actor = null, reason 
     }
 
     const res = db.run(
-      `INSERT INTO sms_messages (bulk_request_id, message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, category, status, billing_state, unit_rate, reserved_amount, retry_count, retry_of, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO sms_messages (bulk_request_id, message_id, customer_id, application_id, sender_id_id, company_id, recipient, text, encoding, segments, category, status, billing_state, unit_rate, reserved_amount, retry_count, retry_of, created_at, updated_at, is_test, original_text)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         orig.bulk_request_id,
         newMsgId,
@@ -587,14 +647,17 @@ async function resendSmsMessage(db, smppPool, messageId, { actor = null, reason 
         orig.retry_count + 1,
         orig.id,
         now,
-        now
+        now,
+        isTest ? 1 : 0,
+        orig.original_text || ''
       ]
     );
     retryRowId = Number(res.lastInsertRowid);
     addMessageHistory(db, retryRowId, 'accepted', 'queued', `${source}:${actorUsername}`, `Resend #${orig.retry_count + 1} of ${orig.message_id} (${effectiveReason})`);
   });
 
-  const useSandbox = simulateSandbox !== null ? Boolean(simulateSandbox) : (Boolean(orig.app_test_flag) || !smppPool.getBoundEntry());
+  const testSandbox = isTest && getTestModeConfig(db).deliveryMode === 'sandbox';
+  const useSandbox = simulateSandbox !== null ? Boolean(simulateSandbox) : (testSandbox || !smppPool.getBoundEntry());
   try {
     const smppRes = await smppPool.submitViaPool({
       sourceAddr: orig.sender_value,
@@ -649,6 +712,7 @@ module.exports = {
   releaseReservationForMessage,
   commitBillingForMessage,
   getEffectiveRate,
+  resolveCategory,
   addMessageHistory,
   updateBulkRequestStatus,
   resendSmsMessage,

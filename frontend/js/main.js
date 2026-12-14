@@ -1,4 +1,5 @@
 import { api, escapeHtml, fmtDate, showToast, statusPill } from './api.js';
+import { icon } from './icons.js';
 import { renderCustomersList, renderCustomerDetail, openAddCustomerModal } from './views/customers.js';
 import { renderSenderIdsList, renderSenderIdDetail } from './views/senderIds.js';
 import { renderSmsConfig, renderSmsWorkspace } from './views/smsConfig.js';
@@ -124,7 +125,7 @@ async function renderOverview(container) {
                     <td><strong>${escapeHtml(a.name)}</strong><div class="muted">${escapeHtml(a.type)}</div></td>
                     <td>${escapeHtml(a.parent_company_name || a.customer_name)}</td>
                     <td class="mono">${a.api_key ? escapeHtml(a.api_key.slice(0, 16) + '...') : '—'}</td>
-                    <td>${a.test_flag ? '<span class="pill pill-info">Sandbox</span>' : '<span class="pill pill-success">Live</span>'}</td>
+                    <td>${a.test_flag ? '<span class="tag tag-test">TEST</span>' : '<span class="tag tag-live">LIVE</span>'}</td>
                     <td>${statusPill(a.status)}</td>
                     <td class="muted">${fmtDate(a.created_at)}</td>
                   </tr>
@@ -167,7 +168,7 @@ async function renderOverview(container) {
         </div>
         ${
           smppRoutes.length === 0
-            ? `<div class="muted">No external SMPP routes configured. Sandbox applications simulate delivery automatically.</div>`
+            ? `<div class="muted">No external SMPP routes configured. Messages are delivered through the built-in sandbox simulator until an SMPP route is bound.</div>`
             : smppRoutes
                 .map(
                   (r) => `
@@ -238,30 +239,38 @@ async function renderOverview(container) {
 function renderLogin() {
   const app = document.getElementById('app');
   app.innerHTML = `
-    <div class="login-wrap">
-      <div class="login-card">
-        <div class="brand-mark" style="margin-bottom:14px;">
-          <div class="brand-badge">SMS</div>
-          <div>
-            <div style="font-weight:700;font-size:15px;">Enterprise Bulk SMS Platform</div>
-            <div class="muted">Internal Operations & Configuration</div>
-          </div>
+    <div class="login-split">
+      <section class="login-hero">
+        <div class="brand-mark"><span class="brand-badge">SMS</span><span style="font-weight:650;font-size:15px;">Bulk SMS Hub · Admin Platform</span></div>
+        <div>
+          <h2>Operate every customer, route and invoice from one console.</h2>
+          <p>Onboard companies, approve sender IDs, manage SMPP routes and keep billing accurate down to the delivered segment.</p>
+          <ul>
+            <li>${icon('building', 18)} Customers, sub-companies and portal access</li>
+            <li>${icon('flask', 18)} Configurable test SMS mode with masking</li>
+            <li>${icon('wallet', 18)} Prepaid and postpaid billing, ledger and invoices</li>
+          </ul>
         </div>
-        <form id="login-form" style="display:flex;flex-direction:column;gap:12px;">
-          <div class="form-field">
-            <label class="form-label">Username or Email</label>
-            <input class="form-input" id="login-user" value="admin" required />
-          </div>
-          <div class="form-field">
-            <label class="form-label">Password</label>
-            <input class="form-input" id="login-pass" type="password" value="Admin123!" required />
-          </div>
-          <button class="btn btn-primary" type="submit">Sign In</button>
-        </form>
-        <div class="muted" style="margin-top:14px;border-top:1px solid var(--border);padding-top:10px;">
-          Default Admin: <span class="mono">admin</span> / <span class="mono">Admin123!</span>
+        <div style="font-size:12px;color:rgba(255,255,255,.6);">Internal operations · authorised staff only</div>
+      </section>
+      <section class="login-panel">
+        <div class="login-card">
+          <h1>Sign in</h1>
+          <div class="muted" style="margin-bottom:22px;font-size:13px;">Use your platform staff account.</div>
+          <form id="login-form" style="display:flex;flex-direction:column;gap:14px;">
+            <div class="form-field">
+              <label class="form-label" for="login-user">Username or email</label>
+              <input class="form-input" id="login-user" value="admin" autocomplete="username" required />
+            </div>
+            <div class="form-field">
+              <label class="form-label" for="login-pass">Password</label>
+              <input class="form-input" id="login-pass" type="password" value="Admin123!" autocomplete="current-password" required />
+            </div>
+            <button class="btn btn-primary" type="submit" style="height:40px;">Sign in</button>
+          </form>
+          <div class="login-hint">Default admin: <span class="mono">admin</span> / <span class="mono">Admin123!</span></div>
         </div>
-      </div>
+      </section>
     </div>
   `;
 
@@ -303,15 +312,15 @@ async function renderApp() {
 
   const pathname = window.location.pathname || '/';
   const navItems = [
-    { group: 'Platform', path: '/', icon: '◈', label: 'Dashboard', show: true },
-    { group: 'Accounts', path: '/customers', icon: '▤', label: 'Customers & Companies', show: can('customer:read') },
-    { group: 'SMS Setup', path: '/sender-ids', icon: '✦', label: 'Sender IDs', show: can('sender_id:read') },
-    { group: 'SMS Setup', path: '/sms-config', icon: '⚙', label: 'SMS Configuration', show: can('application:read') },
-    { group: 'Messaging', path: '/sms', icon: '✉', label: 'Send & Message Log', show: can('sms:read') },
-    { group: 'Finance & Ops', path: '/billing', icon: '₿', label: 'Billing & Finance', show: can('billing:dashboard') },
-    { group: 'Finance & Ops', path: '/reports', icon: '◔', label: 'Reports', show: can('report:sms') },
-    { group: 'Admin', path: '/users', icon: '♟', label: 'Users & Roles', show: can('user:read') },
-    { group: 'Admin', path: '/audit', icon: '☰', label: 'Audit & Jobs', show: can('audit:read') || can('dashboard:system_status') }
+    { group: 'Platform', path: '/', icon: 'dashboard', label: 'Dashboard', show: true },
+    { group: 'Accounts', path: '/customers', icon: 'building', label: 'Customers & Companies', show: can('customer:read') },
+    { group: 'SMS Setup', path: '/sender-ids', icon: 'badge', label: 'Sender IDs', show: can('sender_id:read') },
+    { group: 'SMS Setup', path: '/sms-config', icon: 'settings', label: 'SMS Configuration', show: can('application:read') },
+    { group: 'Messaging', path: '/sms', icon: 'send', label: 'Send & Message Log', show: can('sms:read') },
+    { group: 'Finance & Ops', path: '/billing', icon: 'wallet', label: 'Billing & Finance', show: can('billing:dashboard') },
+    { group: 'Finance & Ops', path: '/reports', icon: 'chart', label: 'Reports', show: can('report:sms') },
+    { group: 'Admin', path: '/users', icon: 'users', label: 'Users & Roles', show: can('user:read') },
+    { group: 'Admin', path: '/audit', icon: 'shield', label: 'Audit & Jobs', show: can('audit:read') || can('dashboard:system_status') }
   ].filter((i) => i.show);
 
   const groups = [...new Set(navItems.map((i) => i.group))];
@@ -332,7 +341,7 @@ async function renderApp() {
         <div class="brand">
           <span class="brand-mark">
             <span class="brand-badge">SMS</span>
-            <span class="brand-text">Bulk SMS Hub</span>
+            <span class="brand-text"><div class="brand-title">Bulk SMS Hub</div><div class="brand-sub">Admin Platform</div></span>
           </span>
         </div>
         <nav class="nav">
@@ -345,7 +354,7 @@ async function renderApp() {
               .map(
                 (i) => `
               <a class="nav-item ${isActive(i.path) ? 'active' : ''}" href="${i.path}" title="${escapeHtml(i.label)}">
-                <span class="nav-icon">${i.icon}</span>
+                <span class="nav-icon">${icon(i.icon, 18)}</span>
                 <span class="nav-label">${i.label}</span>
               </a>
             `
@@ -356,16 +365,16 @@ async function renderApp() {
             .join('')}
           <div class="nav-group-label">Account</div>
           <a class="nav-item ${isActive('/profile') ? 'active' : ''}" href="/profile" title="My Profile">
-            <span class="nav-icon">◎</span>
+            <span class="nav-icon">${icon('user', 18)}</span>
             <span class="nav-label">My Profile</span>
           </a>
           <div class="nav-group-label">Portals & Tools</div>
           <a class="nav-item" href="/portal" target="_blank" title="Company Portal">
-            <span class="nav-icon">⬈</span>
+            <span class="nav-icon">${icon('external', 18)}</span>
             <span class="nav-label">Company Portal</span>
           </a>
           <a class="nav-item" href="/playground" target="_blank" title="Legacy Playground">
-            <span class="nav-icon">↗</span>
+            <span class="nav-icon">${icon('code', 18)}</span>
             <span class="nav-label">Legacy Playground</span>
           </a>
         </nav>
@@ -384,13 +393,13 @@ async function renderApp() {
             <div class="breadcrumb">
               <a href="/" class="spa-crumb" style="color:var(--text-2);">Platform</a>
               <span>/</span>
-              <strong style="text-transform:capitalize;">${escapeHtml(breadcrumbFor(pathname))}</strong>
+              <strong style="text-transform:capitalize;">${escapeHtml((navItems.find((i) => i.path !== '/' && (pathname === i.path || pathname.startsWith(i.path + '/'))) || {}).label || breadcrumbFor(pathname))}</strong>
             </div>
           </div>
 
           <div class="topbar-center">
             <div class="search-box">
-              <span class="muted">⌕</span>
+              <span class="muted">${icon('search', 15)}</span>
               <input id="global-search-input" placeholder="Search customers, companies, sender IDs, SMS..." autocomplete="off" />
               <span class="kbd-badge">Ctrl+K</span>
             </div>
@@ -400,11 +409,11 @@ async function renderApp() {
           <div class="topbar-right">
             <div class="header-pill-group">
               <button class="icon-btn" id="btn-notif" type="button" title="Notifications" aria-label="Notifications">
-                🔔
+                ${icon('bell', 16)}
                 <span class="badge-dot" id="notif-badge" style="display:none;">0</span>
               </button>
               <button class="icon-btn" id="btn-theme-toggle" type="button" title="Toggle theme" aria-label="Toggle theme">
-                ${state.theme === 'dark' ? '☀' : '☾'}
+                ${icon(state.theme === 'dark' ? 'sun' : 'moon', 16)}
               </button>
             </div>
 

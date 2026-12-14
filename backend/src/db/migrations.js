@@ -498,6 +498,23 @@ const MIGRATIONS = [
         created_at TEXT NOT NULL
       );
     `
+  },
+  {
+    version: 3,
+    name: '003_test_sms_mode',
+    sql: `
+      ALTER TABLE sms_messages ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sms_messages ADD COLUMN original_text TEXT NOT NULL DEFAULT '';
+      ALTER TABLE bulk_requests ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE credentials ADD COLUMN label TEXT NOT NULL DEFAULT '';
+      CREATE INDEX IF NOT EXISTS idx_sms_test ON sms_messages(is_test, customer_id, created_at);
+
+      UPDATE customers
+      SET portal_permissions_json = json_insert(portal_permissions_json, '$[#]', 'test_sms')
+      WHERE json_valid(portal_permissions_json)
+        AND portal_permissions_json LIKE '%send_sms%'
+        AND portal_permissions_json NOT LIKE '%test_sms%';
+    `
   }
 ];
 

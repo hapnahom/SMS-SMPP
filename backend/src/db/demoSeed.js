@@ -19,6 +19,7 @@ function ensureSampleCustomerSeeded(db) {
     'sub_customers',
     'sender_ids',
     'send_sms',
+    'test_sms',
     'messages',
     'api_keys',
     'billing',
@@ -86,7 +87,7 @@ function ensureSampleCustomerSeeded(db) {
     const comp1Id = Number(comp1Res.lastInsertRowid);
     db.run(
       `INSERT INTO customers (reference, name, industry, billing_type, account_manager_id, status, parent_customer_id, linked_company_id, tin, city, country, portal_enabled, portal_permissions_json, can_create_api, notes, created_at, updated_at)
-       VALUES (?, ?, 'Other', 'prepaid', ?, 'active', ?, ?, ?, 'Addis Ababa', 'Ethiopia', 1, '["overview","sender_ids","send_sms","messages","reports"]', 0, 'Sub-company under Ethio Horizon Group', ?, ?)`,
+       VALUES (?, ?, 'Other', 'prepaid', ?, 'active', ?, ?, ?, 'Addis Ababa', 'Ethiopia', 1, '["overview","sender_ids","test_sms","send_sms","messages","reports"]', 0, 'Sub-company under Ethio Horizon Group', ?, ?)`,
       ['CUS-1001-1', 'Horizon Retail Co.', amUser ? amUser.id : null, customerId, comp1Id, 'TIN-0098765431', now, now]
     );
     db.run(
@@ -104,7 +105,7 @@ function ensureSampleCustomerSeeded(db) {
     const comp2Id = Number(comp2Res.lastInsertRowid);
     db.run(
       `INSERT INTO customers (reference, name, industry, billing_type, account_manager_id, status, parent_customer_id, linked_company_id, tin, city, country, portal_enabled, portal_permissions_json, can_create_api, notes, created_at, updated_at)
-       VALUES (?, ?, 'Banks', 'prepaid', ?, 'active', ?, ?, ?, 'Addis Ababa', 'Ethiopia', 1, '["overview","sender_ids","send_sms","messages","reports"]', 0, 'Sub-company under Ethio Horizon Group', ?, ?)`,
+       VALUES (?, ?, 'Banks', 'prepaid', ?, 'active', ?, ?, ?, 'Addis Ababa', 'Ethiopia', 1, '["overview","sender_ids","test_sms","send_sms","messages","reports"]', 0, 'Sub-company under Ethio Horizon Group', ?, ?)`,
       ['CUS-1001-2', 'Horizon Pay Ltd.', amUser ? amUser.id : null, customerId, comp2Id, 'TIN-0098765432', now, now]
     );
     db.run(
@@ -181,6 +182,7 @@ function ensureSamplePortalBackfill(db) {
     'sub_customers',
     'sender_ids',
     'send_sms',
+    'test_sms',
     'messages',
     'api_keys',
     'billing',
@@ -212,7 +214,7 @@ function ensureSamplePortalBackfill(db) {
     if (!linked) {
       db.run(
         `INSERT OR IGNORE INTO customers (reference, name, industry, billing_type, account_manager_id, status, parent_customer_id, linked_company_id, tin, city, country, portal_enabled, portal_permissions_json, can_create_api, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '["overview","sender_ids","send_sms","messages","reports"]', 0, 'Sub-company', ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '["overview","sender_ids","test_sms","send_sms","messages","reports"]', 0, 'Sub-company', ?, ?)`,
         [
           `${sample.reference}-${i + 1}`,
           co.name,

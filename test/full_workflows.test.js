@@ -106,7 +106,7 @@ test('Full backend workflows: Postpaid billing, payments, Unknown DLR approval, 
     });
     assert.equal(approveSid.data.senderId.status, 'active');
 
-    // Create application (sandbox) and activate
+    // Create application with a LIVE key and activate (test keys never bill; see test_mode.test.js)
     const appRes = await reqJson(baseUrl, '/api/applications', {
       method: 'POST',
       cookie: opsCookie,
@@ -116,7 +116,7 @@ test('Full backend workflows: Postpaid billing, payments, Unknown DLR approval, 
         name: 'TBank Mobile Alerts',
         allowedSenderIds: [senderId],
         activateNow: true,
-        testFlag: true
+        testFlag: false
       }
     });
     assert.equal(appRes.status, 201);

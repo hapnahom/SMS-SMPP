@@ -4,7 +4,9 @@ const { generateApiCredentials, toCsv } = require('../utils/crypto');
 const { analyzeMessage } = require('../utils/segmentation');
 const { recordAudit, queryAuditLogs } = require('../services/audit');
 const { getAllSettings, updateSetting } = require('../services/settings');
-const { submitBulkSms } = require('../services/sms');
+const { DEFAULT_SETTINGS } = require('../db/seed');
+const { buildTestMessage, getTestModeConfig, normalizeTestConfig } = require('../services/testMode');
+const { submitBulkSms, resolveCategory } = require('../services/sms');
 const { requirePermission } = require('../middleware/auth');
 const { HttpError, readJsonBody, sendJson, sendText } = require('../http/router');
 
@@ -47,7 +49,9 @@ function registerSmsAndConfigRoutes(router, { db, config }) {
               (SELECT COUNT(*) FROM application_sender_ids asi WHERE asi.application_id = a.id AND asi.allowed = 1) AS sender_ids_count,
               (SELECT c.api_key FROM credentials c WHERE c.application_id = a.id AND c.status = 'active' ORDER BY c.id DESC LIMIT 1) AS active_api_key,
               (SELECT c.last4 FROM credentials c WHERE c.application_id = a.id AND c.status = 'active' ORDER BY c.id DESC LIMIT 1) AS active_key_last4,
-              (SELECT c.test_flag FROM credentials c WHERE c.application_id = a.id AND c.status = 'active' ORDER BY c.id DESC LIMIT 1) AS test_flag
+              (SELECT c.test_flag FROM credentials c WHERE c.application_id = a.id AND c.status = 'active' ORDER BY c.id DESC LIMIT 1) AS test_flag,
+              (SELECT c.api_key FROM credentials c WHERE c.application_id = a.id AND c.status = 'active' AND c.test_flag = 1 ORDER BY c.id DESC LIMIT 1) AS test_api_key,
+              (SELECT c.api_key FROM credentials c WHERE c.application_id = a.id AND c.status = 'active' AND c.test_flag = 0 ORDER BY c.id DESC LIMIT 1) AS live_api_key
        FROM applications a
        JOIN customers cu ON cu.id = a.customer_id
        LEFT JOIN customers pc ON pc.id = cu.parent_customer_id
@@ -93,7 +97,7 @@ function registerSmsAndConfigRoutes(router, { db, config }) {
           status,
           Number(body.dailyLimit || 0),
           Number(body.rateLimitPerMin || 0),
-          body.defaultCategory || 'Transactional',
+          resolveCategory(db, body.defaultCategory, 'Transactional'),
           now,
           now
         ]
@@ -218,7 +222,8 @@ function registerSmsAndConfigRoutes(router, { db, config }) {
     const creds = generateApiCredentials(Boolean(body.testFlag));
 
     db.transaction(() => {
-      db.run("UPDATE credentials SET status = 'revoked', revoked_at = ? WHERE application_id = ? AND status = 'active'", [now, id]);
+      // Test and live keys are independent: regenerating one environment never revokes the other.
+      db.run("UPDATE credentials SET status = 'revoked', revoked_at = ? WHERE application_id = ? AND status = 'active' AND test_flag = ?", [now, id, body.testFlag ? 1 : 0]);
       db.run(
         `INSERT INTO credentials (application_id, api_key, secret_hash, last4, status, test_flag, generated_at, generated_by)
          VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`,
@@ -231,7 +236,8 @@ function registerSmsAndConfigRoutes(router, { db, config }) {
       actorUsername: actor.username,
       entityType: 'application',
       entityId: id,
-      action: 'regenerate_credentials'
+      action: 'regenerate_credentials',
+      after: { environment: body.testFlag ? 'test' : 'live' }
     });
 
     sendJson(ctx.res, 200, {
@@ -371,14 +377,27 @@ function registerSmsAndConfigRoutes(router, { db, config }) {
 
   router.put('/api/settings/:key', async (ctx) => {
     const key = ctx.params.key;
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) {
+      throw new HttpError(404, `Unknown settings group "${key}"`, 'UNKNOWN_SETTING');
+    }
     let perm = 'settings:message';
     if (['pricing', 'billing', 'currency_tax'].includes(key)) perm = 'settings:pricing';
+    else if (key === 'test_mode') perm = 'settings:message';
     else if (key === 'integrations') perm = 'settings:integration';
     else if (key === 'users_auth') perm = 'settings:user_auth';
     const actor = requirePermission(ctx, perm);
     const body = await readJsonBody(ctx.req);
     const updated = updateSetting(db, key, body.value || body, actor, body.reason || '');
     sendJson(ctx.res, 200, { key, value: updated });
+  });
+
+  // Live preview of how a message looks in test mode with the current (or proposed) test settings.
+  router.post('/api/test-mode/preview', async (ctx) => {
+    requirePermission(ctx, 'settings:read');
+    const body = await readJsonBody(ctx.req);
+    const cfg = { ...getTestModeConfig(db), ...(body.config || {}) };
+    const built = buildTestMessage(String(body.text || ''), normalizeTestConfig(cfg));
+    sendJson(ctx.res, 200, { preview: built.text, maskedCount: built.maskedCount, segments: analyzeMessage(built.text) });
   });
 
   router.get('/api/audit-log', async (ctx) => {
@@ -437,7 +456,8 @@ function registerSmsAndConfigRoutes(router, { db, config }) {
       recipients: body.recipients,
       text: body.text,
       category: body.category,
-      simulateSandbox: Boolean(body.simulateSandbox)
+      simulateSandbox: Boolean(body.simulateSandbox),
+      testMode: Boolean(body.testMode)
     });
     sendJson(ctx.res, 200, result);
   });

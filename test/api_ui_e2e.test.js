@@ -196,6 +196,20 @@ test('End-to-end API coverage: user profile, password change, sessions, notifica
     });
     assert.equal(pApi.status, 201);
 
+    // Live portal sending is gated until the company has completed a test SMS
+    const pSendBlocked = await fetch(`${baseUrl}/api/portal/sms/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: pCookie },
+      body: JSON.stringify({ senderId: 'HORIZON', recipients: ['+251911000055'], text: 'Portal live before test' })
+    });
+    assert.equal(pSendBlocked.status, 403);
+    const pTest = await fetch(`${baseUrl}/api/portal/test-sms/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: pCookie },
+      body: JSON.stringify({ senderId: 'HORIZON', recipients: ['+251911000055'], text: 'Portal test 100 ETB' })
+    });
+    assert.equal(pTest.status, 200);
+
     const pSend = await fetch(`${baseUrl}/api/portal/sms/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: pCookie },

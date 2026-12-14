@@ -4,11 +4,12 @@ const PORTAL_MODULES = [
   { key: 'overview', label: 'Portal Overview' },
   { key: 'sub_customers', label: 'Sub-Companies / Customers' },
   { key: 'sender_ids', label: 'Sender IDs' },
-  { key: 'send_sms', label: 'Send & Bulk SMS' },
+  { key: 'test_sms', label: 'Test SMS (free, masked)' },
+  { key: 'send_sms', label: 'Send Live SMS' },
   { key: 'messages', label: 'Message Logs' },
-  { key: 'api_keys', label: 'API Keys' },
-  { key: 'billing', label: 'Billing & Invoices' },
-  { key: 'reports', label: 'Reports' }
+  { key: 'api_keys', label: 'API Keys (test & live)' },
+  { key: 'billing', label: 'Billing, Balance & Ledger' },
+  { key: 'reports', label: 'Usage Reports & KPIs' }
 ];
 
 export async function renderCustomersList(container, { navigate, can }) {
@@ -179,6 +180,12 @@ export async function openAddCustomerModal({ navigate, presetParentId = null, ro
     const r = await api('/api/customers?parentCustomerId=root');
     rootCompanies = r.customers || [];
   }
+  // Defaults come from the same admin settings the portal shows (pricing, currency)
+  let defaults = { rate: 0.45, currency: 'ETB' };
+  try {
+    const st = (await api('/api/settings')).settings;
+    defaults = { rate: Number(st.pricing.defaultRatePerSegment || 0.45), currency: st.currency_tax.currency || 'ETB' };
+  } catch (_) {}
 
   openModal({
     title: presetParentId ? 'Add Sub-Company / Customer' : 'New Company / Customer',
@@ -230,16 +237,21 @@ export async function openAddCustomerModal({ navigate, presetParentId = null, ro
           </select>
         </div>
         <div class="form-field" id="rate-field">
-          <label class="form-label">Rate per Delivered Segment</label>
-          <input class="form-input mono" name="ratePerSegment" type="number" step="0.01" value="0.45" />
+          <label class="form-label">Rate per Delivered Segment (${escapeHtml(defaults.currency)})</label>
+          <input class="form-input mono" name="ratePerSegment" type="number" step="0.01" value="${defaults.rate}" />
         </div>
         <div class="form-field" id="prepaid-bal-wrap">
-          <label class="form-label">Initial Prepaid Credit</label>
+          <label class="form-label">Initial Prepaid Credit (${escapeHtml(defaults.currency)})</label>
           <input class="form-input mono" name="initialBalance" type="number" step="0.01" value="1000" />
         </div>
         <div class="form-field" id="postpaid-limit-wrap" style="display:none;">
-          <label class="form-label">Postpaid Credit Limit</label>
+          <label class="form-label">Postpaid Credit Limit (${escapeHtml(defaults.currency)})</label>
           <input class="form-input mono" name="creditLimit" type="number" step="1" value="25000" />
+        </div>
+        <div class="form-field" id="threshold-wrap">
+          <label class="form-label">Low-Balance Alert Threshold (${escapeHtml(defaults.currency)})</label>
+          <input class="form-input mono" name="lowBalanceThreshold" type="number" step="1" value="100" />
+          <div class="form-help">Shown to the customer in their portal.</div>
         </div>
         <div class="form-field">
           <label class="form-label">Status</label>
@@ -277,7 +289,7 @@ export async function openAddCustomerModal({ navigate, presetParentId = null, ro
               ${PORTAL_MODULES.map(
                 (m) => `
                 <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;">
-                  <input type="checkbox" name="portalPerms" value="${m.key}" ${['overview', 'sub_customers', 'sender_ids', 'send_sms', 'messages', 'reports', 'api_keys'].includes(m.key) ? 'checked' : ''} />
+                  <input type="checkbox" name="portalPerms" value="${m.key}" ${['overview', 'sub_customers', 'sender_ids', 'test_sms', 'send_sms', 'messages', 'reports', 'api_keys', 'billing'].includes(m.key) ? 'checked' : ''} />
                   ${escapeHtml(m.label)}
                 </label>
               `
@@ -311,6 +323,7 @@ export async function openAddCustomerModal({ navigate, presetParentId = null, ro
         document.getElementById('rate-field').style.display = hasParent ? 'none' : 'flex';
         document.getElementById('prepaid-bal-wrap').style.display = hasParent || sel.value === 'postpaid' ? 'none' : 'flex';
         document.getElementById('postpaid-limit-wrap').style.display = !hasParent && sel.value === 'postpaid' ? 'flex' : 'none';
+        document.getElementById('threshold-wrap').style.display = hasParent ? 'none' : 'flex';
       };
       syncParentFields();
       parentSel.onchange = syncParentFields;
@@ -340,6 +353,7 @@ export async function openAddCustomerModal({ navigate, presetParentId = null, ro
               ratePerSegment: Number(fd.get('ratePerSegment')),
               initialBalance: Number(fd.get('initialBalance') || 0),
               creditLimit: Number(fd.get('creditLimit') || 0),
+              lowBalanceThreshold: Number(fd.get('lowBalanceThreshold') || 100),
               status: fd.get('status'),
               portalEnabled: Boolean(fd.get('portalEnabled')),
               canCreateApi: fd.get('canCreateApi') === '1',

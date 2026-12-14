@@ -1,4 +1,5 @@
 import { api, escapeHtml, fmtDate, openModal, showToast, statusPill } from '../api.js';
+import { icon } from '../icons.js';
 
 export async function renderSmsConfig(container, { can, state }) {
   const [appsRes, routesRes, settingsRes, custRes, compRes, sidRes] = await Promise.all([
@@ -20,10 +21,13 @@ export async function renderSmsConfig(container, { can, state }) {
 
   container.innerHTML = `
     <div class="page-header">
-      <h1 class="page-title">SMS Configuration</h1>
+      <div>
+        <h1 class="page-title">SMS Configuration</h1>
+        <div class="page-subtitle">API applications and their test and live keys, SMPP routes, message defaults, and the customer test SMS mode.</div>
+      </div>
       <div class="actions-row">
-        ${can('application:write') ? `<button class="btn btn-primary" id="btn-new-app">+ New API Application</button>` : ''}
-        ${can('settings:integration') ? `<button class="btn btn-secondary" id="btn-new-route">+ Add SMPP Route</button>` : ''}
+        ${can('settings:integration') ? `<button class="btn btn-secondary" id="btn-new-route">${icon('plus', 15)}Add SMPP route</button>` : ''}
+        ${can('application:write') ? `<button class="btn btn-primary" id="btn-new-app">${icon('plus', 15)}New API application</button>` : ''}
       </div>
     </div>
 
@@ -32,6 +36,7 @@ export async function renderSmsConfig(container, { can, state }) {
         <button class="tab ${activeTab === 'apps' ? 'active' : ''}" data-tab="apps">Applications & API Keys (${apps.length})</button>
         <button class="tab ${activeTab === 'smpp' ? 'active' : ''}" data-tab="smpp">SMPP Gateway Routes (${routes.length})</button>
         <button class="tab ${activeTab === 'defaults' ? 'active' : ''}" data-tab="defaults">SMS Structure & Defaults</button>
+        ${can('settings:read') ? `<button class="tab ${activeTab === 'test_mode' ? 'active' : ''}" data-tab="test_mode">Test SMS Mode</button>` : ''}
       </div>
       <div id="sms-config-body"></div>
     </div>
@@ -46,7 +51,7 @@ export async function renderSmsConfig(container, { can, state }) {
 
   const newAppBtn = document.getElementById('btn-new-app');
   if (newAppBtn) {
-    newAppBtn.onclick = () => openNewAppModal({ customers, companies, senderIds, onSaved: () => renderSmsConfig(container, { can, state }) });
+    newAppBtn.onclick = () => openNewAppModal({ customers, companies, senderIds, categories: (settings.message || {}).categories, onSaved: () => renderSmsConfig(container, { can, state }) });
   }
   const newRouteBtn = document.getElementById('btn-new-route');
   if (newRouteBtn) {
@@ -73,12 +78,12 @@ export async function renderSmsConfig(container, { can, state }) {
           </select>
           <select class="form-select" id="app-f-cat" style="width:140px;">
             <option value="">All Categories</option>
-            <option>Transactional</option><option>OTP</option><option>Alert</option><option>Marketing</option>
+            ${(Array.isArray((settings.message || {}).categories) ? settings.message.categories : ['OTP', 'Transactional', 'Alert', 'Marketing']).map((c) => `<option>${escapeHtml(c)}</option>`).join('')}
           </select>
-          <select class="form-select" id="app-f-mode" style="width:130px;">
-            <option value="">All Modes</option>
-            <option value="sandbox">Sandbox</option>
-            <option value="live">Live</option>
+          <select class="form-select" id="app-f-mode" style="width:150px;">
+            <option value="">All keys</option>
+            <option value="sandbox">Has test key</option>
+            <option value="live">Has live key</option>
           </select>
           <button class="btn btn-secondary btn-sm" id="app-f-reset">Reset</button>
         </div>
@@ -111,8 +116,8 @@ export async function renderSmsConfig(container, { can, state }) {
         if (cid && String(a.customer_id) !== cid) return false;
         if (st && a.status !== st) return false;
         if (cat && a.default_category !== cat) return false;
-        if (mode === 'sandbox' && !a.test_flag) return false;
-        if (mode === 'live' && a.test_flag) return false;
+        if (mode === 'sandbox' && !a.test_api_key) return false;
+        if (mode === 'live' && !a.live_api_key) return false;
         if (q && !a.name.toLowerCase().includes(q) && !a.customer_name.toLowerCase().includes(q) && !(a.parent_company_name || '').toLowerCase().includes(q)) return false;
         return true;
       });
@@ -127,13 +132,18 @@ export async function renderSmsConfig(container, { can, state }) {
           <tr>
             <td><strong>${escapeHtml(a.name)}</strong><div class="muted">${escapeHtml(a.type)} · ${escapeHtml(a.default_category)}</div></td>
             <td><strong>${escapeHtml(a.parent_company_name || a.customer_name)}</strong><div class="muted">${escapeHtml(a.company_name || a.customer_name)}</div></td>
-            <td class="mono">${a.active_api_key ? `${escapeHtml(a.active_api_key)} (${a.test_flag ? 'Sandbox' : 'Live'})` : '—'}</td>
+            <td>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <div class="row" style="gap:6px;flex-wrap:nowrap;"><span class="tag tag-test">TEST</span><span class="mono" style="font-size:12px;">${a.test_api_key ? escapeHtml(a.test_api_key.slice(0, 20)) + '…' : '<span class="muted">none</span>'}</span></div>
+                <div class="row" style="gap:6px;flex-wrap:nowrap;"><span class="tag tag-live">LIVE</span><span class="mono" style="font-size:12px;">${a.live_api_key ? escapeHtml(a.live_api_key.slice(0, 20)) + '…' : '<span class="muted">none</span>'}</span></div>
+              </div>
+            </td>
             <td class="mono">${a.sender_ids_count}</td>
             <td class="mono">${a.daily_limit === 0 ? 'Unlimited' : a.daily_limit}</td>
             <td>${statusPill(a.status)}</td>
             <td>
               <div class="actions-row">
-                <button class="btn btn-secondary btn-sm" data-manage-app="${a.id}">Manage Senders / Keys</button>
+                <button class="btn btn-secondary btn-sm" data-manage-app="${a.id}">Manage keys & senders</button>
               </div>
             </td>
           </tr>
@@ -208,6 +218,8 @@ export async function renderSmsConfig(container, { can, state }) {
         renderSmsConfig(container, { can, state });
       };
     });
+  } else if (activeTab === 'test_mode') {
+    renderTestModeSettings(body, { can, settings, container, state });
   } else {
     const pricing = settings.pricing || {};
     const msg = settings.message || {};
@@ -371,7 +383,129 @@ export async function renderSmsConfig(container, { can, state }) {
   }
 }
 
-function openNewAppModal({ customers, companies, senderIds, onSaved }) {
+function renderTestModeSettings(body, { can, settings, container, state }) {
+  const t = settings.test_mode || {};
+  const editable = can('settings:message');
+  const sel = (name, opts, val) => `<select class="form-select" name="${name}" ${editable ? '' : 'disabled'}>${opts.map(([v, l]) => `<option value="${v}" ${String(val) === String(v) ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  const chk = (name, val, label) => `<label class="checkbox-row"><input type="checkbox" name="${name}" ${val !== false ? 'checked' : ''} ${editable ? '' : 'disabled'} />${label}</label>`;
+
+  body.innerHTML = `
+    <div class="grid-2-1">
+      <form id="tm-form" class="form-grid">
+        <div class="form-field full">
+          <div class="callout callout-test">${icon('flask', 18)}<div><div class="callout-title">Test SMS mode</div>Customers can send free test SMS from the portal or with a test API key (<span class="mono">ak_test_…</span>) before they get a live key. Test SMS carry a label and have amounts, numbers and currencies masked so recipients never mistake them for a real transaction. They are never billed.</div></div>
+        </div>
+        <div class="form-section-title">General</div>
+        <div class="form-field full">${chk('enabled', t.enabled, '<strong>Enable test SMS mode</strong> for all customers')}</div>
+        <div class="form-field full">${chk('requireTestBeforeLive', t.requireTestBeforeLive, 'Require at least one delivered test SMS before a customer can create a live key or send live SMS from the portal')}</div>
+        <div class="form-field">
+          <label class="form-label">Delivery of test SMS</label>
+          ${sel('deliveryMode', [['live_masked', 'Deliver to handset (masked)'], ['sandbox', 'Simulate only (no handset)']], t.deliveryMode || 'live_masked')}
+        </div>
+        <div class="form-field">
+          <label class="form-label">Max recipients per test</label>
+          <input class="form-input mono" name="maxRecipientsPerRequest" type="number" min="1" value="${Number(t.maxRecipientsPerRequest || 5)}" ${editable ? '' : 'disabled'} />
+        </div>
+        <div class="form-field">
+          <label class="form-label">Daily test SMS per customer (0 = unlimited)</label>
+          <input class="form-input mono" name="dailyLimitPerCustomer" type="number" min="0" value="${Number(t.dailyLimitPerCustomer ?? 50)}" ${editable ? '' : 'disabled'} />
+        </div>
+        <div class="form-section-title">Label</div>
+        <div class="form-field">
+          <label class="form-label">Label text</label>
+          <input class="form-input" name="label" value="${escapeHtml(t.label || 'TEST SMS - NOT A REAL TRANSACTION')}" ${editable ? '' : 'disabled'} />
+          <div class="form-help">Shown in square brackets, e.g. [TEST SMS - NOT A REAL TRANSACTION].</div>
+        </div>
+        <div class="form-field">
+          <label class="form-label">Label position</label>
+          ${sel('labelPosition', [['prefix', 'Start of message'], ['suffix', 'End of message'], ['both', 'Start and end']], t.labelPosition || 'prefix')}
+        </div>
+        <div class="form-section-title">Masking</div>
+        <div class="form-field">
+          <label class="form-label">Mask character</label>
+          ${sel('maskChar', [['*', 'Asterisk  ( ** )'], ['#', 'Hash  ( ## )'], ['X', 'Letter X  ( XX )']], t.maskChar || '*')}
+        </div>
+        <div class="form-field">
+          <label class="form-label">Mask style</label>
+          ${sel('maskStyle', [['fixed', 'Fixed: every value becomes **'], ['per_digit', 'Per digit: 1,250.00 becomes *,***.**']], t.maskStyle || 'fixed')}
+        </div>
+        <div class="form-field">
+          <label class="form-label">Fixed mask length</label>
+          <input class="form-input mono" name="fixedMaskLength" type="number" min="2" max="8" value="${Number(t.fixedMaskLength || 2)}" ${editable ? '' : 'disabled'} />
+        </div>
+        <div class="form-field" style="justify-content:flex-end;gap:8px;">
+          ${chk('maskCurrency', t.maskCurrency, 'Mask money amounts and currencies')}
+          ${chk('maskNumbers', t.maskNumbers, 'Mask all other numbers (dates, references, OTPs)')}
+        </div>
+        <div class="form-field full">
+          <label class="form-label">Currency words and symbols to mask</label>
+          <input class="form-input mono" name="currencyTokens" value="${escapeHtml((t.currencyTokens || ['ETB', 'Birr', 'Br', 'USD', 'EUR', 'GBP', '$', '€', '£']).join(', '))}" ${editable ? '' : 'disabled'} />
+          <div class="form-help">Comma-separated. Words match whole words only, so "Br" does not affect "Bread".</div>
+        </div>
+        ${editable ? `<div class="form-field full"><button class="btn btn-primary" type="submit" style="width:fit-content;">Save test SMS settings</button></div>` : ''}
+      </form>
+      <div class="stack">
+        <div class="card" style="box-shadow:none;">
+          <div class="section-header">Live preview</div>
+          <textarea class="form-textarea" id="tm-sample" rows="4">Dear customer, ETB 1,250.00 was credited on 14/12. Balance: 8,400 Birr. OTP 482913.</textarea>
+          <div class="phone" style="margin-top:14px;"><div class="phone-screen">
+            <div class="phone-sender">SENDER</div>
+            <div class="sms-bubble" id="tm-preview">…</div>
+            <div class="sms-meta" id="tm-meta"></div>
+          </div></div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const form = document.getElementById('tm-form');
+  const readForm = () => {
+    const fd = new FormData(form);
+    return {
+      enabled: form.enabled.checked,
+      requireTestBeforeLive: form.requireTestBeforeLive.checked,
+      deliveryMode: fd.get('deliveryMode') || t.deliveryMode,
+      maxRecipientsPerRequest: Number(fd.get('maxRecipientsPerRequest') || 5),
+      dailyLimitPerCustomer: Number(fd.get('dailyLimitPerCustomer') || 0),
+      label: String(fd.get('label') || '').trim() || 'TEST SMS - NOT A REAL TRANSACTION',
+      labelPosition: fd.get('labelPosition') || 'prefix',
+      maskChar: fd.get('maskChar') || '*',
+      maskStyle: fd.get('maskStyle') || 'fixed',
+      fixedMaskLength: Number(fd.get('fixedMaskLength') || 2),
+      maskCurrency: form.maskCurrency.checked,
+      maskNumbers: form.maskNumbers.checked,
+      currencyTokens: String(fd.get('currencyTokens') || '').split(',').map((x) => x.trim()).filter(Boolean)
+    };
+  };
+  let timer = null;
+  const preview = async () => {
+    try {
+      const r = await api('/api/test-mode/preview', { method: 'POST', body: { text: document.getElementById('tm-sample').value, config: readForm() } });
+      document.getElementById('tm-preview').textContent = r.preview;
+      document.getElementById('tm-meta').textContent = `${r.segments.encoding.toUpperCase()} · ${r.segments.segments} segment(s) · ${r.maskedCount} value(s) masked`;
+    } catch (err) {
+      document.getElementById('tm-preview').textContent = err.message;
+    }
+  };
+  const schedule = () => { clearTimeout(timer); timer = setTimeout(preview, 200); };
+  form.oninput = schedule;
+  form.onchange = schedule;
+  document.getElementById('tm-sample').oninput = schedule;
+  preview();
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/settings/test_mode', { method: 'PUT', body: readForm() });
+      showToast('Test SMS settings saved');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+}
+
+function openNewAppModal({ customers, companies, senderIds, categories, onSaved }) {
+  const cats = Array.isArray(categories) && categories.length ? categories : ['Transactional', 'OTP', 'Alert', 'Marketing'];
   openModal({
     title: 'New Application & API Key',
     bodyHtml: `
@@ -404,10 +538,7 @@ function openNewAppModal({ customers, companies, senderIds, onSaved }) {
         <div class="form-field">
           <label class="form-label">Default Category</label>
           <select class="form-select" name="defaultCategory">
-            <option>Transactional</option>
-            <option>OTP</option>
-            <option>Alert</option>
-            <option>Marketing</option>
+            ${cats.map((c) => `<option ${c === 'Transactional' ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
           </select>
         </div>
         <div class="form-field">
@@ -423,10 +554,13 @@ function openNewAppModal({ customers, companies, senderIds, onSaved }) {
             <input type="checkbox" name="activateNow" checked />
             <span>Activate & generate API key immediately</span>
           </label>
-          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:4px;">
-            <input type="checkbox" name="testFlag" checked />
-            <span>Sandbox / Test mode (simulates delivery if no external SMSC is bound)</span>
-          </label>
+          <div class="form-field" style="margin-top:8px;max-width:360px;">
+            <label class="form-label">First API key</label>
+            <select class="form-select" name="keyEnv">
+              <option value="test">Test key (ak_test_…): free, labelled, masked</option>
+              <option value="live">Live key (ak_live_…): real delivery, billed</option>
+            </select>
+          </div>
         </div>
       </form>
     `,
@@ -479,7 +613,7 @@ function openNewAppModal({ customers, companies, senderIds, onSaved }) {
               dailyLimit: Number(fd.get('dailyLimit') || 0),
               allowedSenderIds,
               activateNow: Boolean(fd.get('activateNow')),
-              testFlag: Boolean(fd.get('testFlag'))
+              testFlag: fd.get('keyEnv') !== 'live'
             }
           });
           close();
@@ -499,9 +633,9 @@ function openNewAppModal({ customers, companies, senderIds, onSaved }) {
 
 function showCredentialsModal(creds, onDone) {
   openModal({
-    title: 'API Credentials Generated (Save Secret Now)',
+    title: `${creds.testFlag ? 'Test' : 'Live'} API key generated`,
     bodyHtml: `
-      <p class="muted">Copy your API secret now — it will not be shown again in full.</p>
+      <div class="callout ${creds.testFlag ? 'callout-test' : 'callout-warning'}" style="margin-bottom:12px;">${icon(creds.testFlag ? 'flask' : 'alert', 18)}<div>${creds.testFlag ? 'Test key: messages are free, labelled as test and masked.' : 'Live key: messages are delivered as typed and billed.'} Copy the secret now. It will not be shown again.</div></div>
       <div class="form-grid">
         <div class="form-field full">
           <label class="form-label">API Key</label>
@@ -526,19 +660,29 @@ function showCredentialsModal(creds, onDone) {
 async function openManageAppModal(appId, { can, onSaved }) {
   const data = await api(`/api/applications/${appId}`);
   const { application, credentials, availableSenders } = data;
-  const activeCred = credentials.find((c) => c.status === 'active');
+  const testCred = credentials.find((c) => c.status === 'active' && c.test_flag);
+  const liveCred = credentials.find((c) => c.status === 'active' && !c.test_flag);
+  const canKeys = can('application:credentials');
+  const keyLine = (cred, env) => `
+    <div class="key-row">
+      ${env === 'test' ? '<span class="tag tag-test">TEST</span>' : '<span class="tag tag-live">LIVE</span>'}
+      <span class="mono">${cred ? `${escapeHtml(cred.api_key)}` : `<span class="muted">No active ${env} key</span>`}</span>
+      ${cred ? `<span class="muted" style="white-space:nowrap;">••••${escapeHtml(cred.last4)}</span>` : ''}
+      ${canKeys ? `<button class="btn btn-sm ${env === 'live' ? 'btn-primary' : 'btn-secondary'}" data-regen="${env}">${cred ? 'Roll' : 'Generate'} ${env} key</button>` : ''}
+    </div>`;
 
   openModal({
     title: `Configure ${application.name}`,
     bodyHtml: `
-      <div style="display:flex;flex-direction:column;gap:14px;">
+      <div style="display:flex;flex-direction:column;gap:16px;">
         <div>
-          <div class="form-label">Active API Key</div>
-          <div class="code-box">${activeCred ? `${escapeHtml(activeCred.api_key)} (secret ****${escapeHtml(activeCred.last4)})` : 'No active key yet'}</div>
+          <div class="form-label" style="margin-bottom:6px;">API keys</div>
+          <div class="stack" style="gap:8px;">${keyLine(testCred, 'test')}${keyLine(liveCred, 'live')}</div>
+          <div class="form-help" style="margin-top:6px;">Test keys send free, labelled and masked test SMS. Live keys send the exact text and are billed. Rolling one never affects the other.</div>
         </div>
         <div>
-          <div class="form-label" style="margin-bottom:6px;">Allowed Sender IDs (Number & Company Name)</div>
-          <div id="manage-senders-list" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto;border:1px solid var(--border);padding:10px;border-radius:6px;">
+          <div class="form-label" style="margin-bottom:6px;">Allowed sender IDs</div>
+          <div id="manage-senders-list" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto;border:1px solid var(--border);padding:10px;border-radius:8px;">
             ${
               availableSenders.length === 0
                 ? `<span class="muted">No sender IDs under this customer yet.</span>`
@@ -549,7 +693,7 @@ async function openManageAppModal(appId, { can, onSaved }) {
                     <span>
                       <input type="checkbox" class="mgr-sender-cb" value="${s.id}" ${s.allowed ? 'checked' : ''} />
                       <strong class="mono">${escapeHtml(s.value)}</strong>
-                      <span class="muted">(${s.type === 'numeric' ? 'Number' : 'Company Name'} · ${escapeHtml(s.company_name)})</span>
+                      <span class="muted">(${s.type === 'numeric' ? 'Number' : 'Company name'} · ${escapeHtml(s.company_name)})</span>
                     </span>
                     ${statusPill(s.status)}
                   </label>
@@ -562,11 +706,12 @@ async function openManageAppModal(appId, { can, onSaved }) {
       </div>
     `,
     footerHtml: `
-      ${can('application:credentials') ? `<button class="btn btn-danger" id="mgr-regen">Regenerate API Key</button>` : ''}
       <button class="btn btn-secondary" id="mgr-close">Close</button>
-      <button class="btn btn-primary" id="mgr-save">Save Sender Permissions</button>
+      <button class="btn btn-primary" id="mgr-save">Save sender permissions</button>
     `,
     onMount(close) {
+      const root = document.getElementById('modal-root');
+      root.querySelector('.modal').classList.add('modal-wide');
       document.getElementById('mgr-close').onclick = close;
       document.getElementById('mgr-save').onclick = async () => {
         const senderIdIds = [...document.querySelectorAll('.mgr-sender-cb:checked')].map((el) => Number(el.value));
@@ -579,14 +724,15 @@ async function openManageAppModal(appId, { can, onSaved }) {
           showToast(err.message, 'error');
         }
       };
-      const regenBtn = document.getElementById('mgr-regen');
-      if (regenBtn) {
-        regenBtn.onclick = async () => {
-          if (!window.confirm('Revoke current API key and generate a new pair?')) return;
+      root.querySelectorAll('[data-regen]').forEach((b) => {
+        b.onclick = async () => {
+          const env = b.dataset.regen;
+          const existing = env === 'test' ? testCred : liveCred;
+          if (existing && !window.confirm(`Revoke the current ${env} key and generate a new one? The ${env === 'test' ? 'live' : 'test'} key is not affected.`)) return;
           try {
             const res = await api(`/api/applications/${appId}/credentials/regenerate`, {
               method: 'POST',
-              body: { testFlag: Boolean(activeCred?.test_flag) }
+              body: { testFlag: env === 'test' }
             });
             close();
             showCredentialsModal(res.credentials, onSaved);
@@ -594,7 +740,7 @@ async function openManageAppModal(appId, { can, onSaved }) {
             showToast(err.message, 'error');
           }
         };
-      }
+      });
     }
   });
 }
@@ -783,10 +929,16 @@ export async function renderSmsWorkspace(container) {
           <div class="form-help" id="sms-seg-info">Encoding: GSM-7 · 1 segment</div>
         </div>
         <div class="form-field full" style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
-            <input type="checkbox" name="simulateSandbox" checked />
-            <span>Use Sandbox simulator if no external SMSC is connected</span>
-          </label>
+          <div class="row" style="gap:16px;">
+            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+              <input type="checkbox" name="simulateSandbox" checked />
+              <span>Use sandbox simulator if no external SMSC is connected</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+              <input type="checkbox" name="testMode" />
+              <span><span class="tag tag-test">TEST</span> Send as test SMS (labelled, masked, not billed)</span>
+            </label>
+          </div>
           <button class="btn btn-primary" type="submit">Send Bulk SMS</button>
         </div>
       </form>
@@ -1025,7 +1177,8 @@ export async function renderSmsWorkspace(container) {
           recipients,
           text: fd.get('text'),
           category: fd.get('category'),
-          simulateSandbox: Boolean(fd.get('simulateSandbox'))
+          simulateSandbox: Boolean(fd.get('simulateSandbox')),
+          testMode: Boolean(fd.get('testMode'))
         }
       });
       showToast(`Sent ${res.recipientCount} message(s) for ${res.parentCompanyName || 'Parent'} via "${res.senderId}"`);
@@ -1090,7 +1243,7 @@ export async function renderSmsWorkspace(container) {
         <td class="muted">${escapeHtml(m.company_name || m.customer_name || '—')}</td>
         <td class="mono"><strong>${escapeHtml(m.sender_value || '—')}</strong> <span class="muted">${m.sender_type === 'numeric' ? '(Num)' : '(Name)'}</span></td>
         <td class="mono">${escapeHtml(m.recipient)}</td>
-        <td>${escapeHtml(m.category)}</td>
+        <td>${escapeHtml(m.category)}${m.is_test ? ' <span class="tag tag-test">TEST</span>' : ''}</td>
         <td class="mono">${m.segments} (${escapeHtml(m.encoding)})</td>
         <td>${statusPill(m.status)}</td>
         <td class="mono">${Number(m.billed_amount || 0).toFixed(2)}</td>
